@@ -1,0 +1,20 @@
+# Node / JS
+node_modules/
+dist/
+build/
+.next/
+.cache/
+
+# Python
+__pycache__/
+*.pyc
+
+# Env and local config
+.env
+.env.*
+
+# Logs and dumps
+*.log
+
+# OS / editor
+.DS_Store

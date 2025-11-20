@@ -1,0 +1,58 @@
+{
+  "mcpServers": {
+    "chrome-devtools": {
+      "command": "node",
+      "args": [
+        "/home/reggie/vscode_folder/MCP/chrome-devtools-mcp/build/src/index.js",
+        "--headless",
+        "--isolated",
+        "--logFile=/home/reggie/vscode_folder/story_gen/story-app/chrome-devtools-mcp.log",
+        "--executablePath=/usr/bin/google-chrome",
+        "--chromeArg=--no-sandbox",
+        "--chromeArg=--disable-dev-shm-usage",
+        "--chromeArg=--disable-crash-reporter",
+        "--chromeArg=--disable-breakpad"
+      ],
+      "env": {
+        "DEBUG": "mcp:*"
+      },
+      "cwd": "/home/reggie/vscode_folder/MCP/chrome-devtools-mcp"
+    },
+    "chrome-devtools-headless": {
+      "command": "node",
+      "args": [
+        "/home/reggie/vscode_folder/MCP/chrome-devtools-mcp/build/src/index.js",
+        "--headless",
+        "--isolated",
+        "--logFile=/home/reggie/vscode_folder/story_gen/story-app/chrome-devtools-headless-mcp.log",
+        "--executablePath=/usr/bin/google-chrome",
+        "--chromeArg=--no-sandbox",
+        "--chromeArg=--disable-dev-shm-usage",
+        "--chromeArg=--disable-crash-reporter",
+        "--chromeArg=--disable-breakpad"
+      ],
+      "env": {
+        "DEBUG": "mcp:*"
+      },
+      "cwd": "/home/reggie/vscode_folder/MCP/chrome-devtools-mcp"
+    },
+    "consult-llm-mcp": {
+      "command": "npx",
+      "args": ["-y", "consult-llm-mcp@latest"]
+    },
+    "rolldev": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@disrex/rolldev-mcp-server"
+      ]  
+    },
+    "system-monitor": {
+      "command": "/home/reggie/miniconda3/envs/mcp-monitor/bin/python",
+      "args": [
+        "/home/reggie/vscode_folder/MCP/mcp-system-monitor/mcp_system_monitor_server.py"
+      ],
+      "cwd": "/home/reggie/vscode_folder/MCP/mcp-system-monitor"
+    }
+  }
+}
