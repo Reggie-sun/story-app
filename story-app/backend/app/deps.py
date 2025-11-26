@@ -8,7 +8,8 @@ from typing import Any, Dict, Optional, Tuple
 class Resources:
     pipe: Any = None
     pipe_target_size: Optional[Tuple[int, int]] = None
-    controlnet_cache: Dict[str, Any] = field(default_factory=dict)
+    active_lora: Optional[str] = None
+    lora_scale: float = 1.0
 
 
 resources = Resources()

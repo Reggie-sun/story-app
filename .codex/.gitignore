@@ -1,1 +1,9 @@
 tmp/
+# Local cache and logs
+*.log
+*.tmp
+*.bak
+.DS_Store
+
+# Editor swaps
+*.swp

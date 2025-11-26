@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     OLLAMA_MODEL: str = "qwen2.5-coder:14b"
     OLLAMA_VL_MODEL: Optional[str] = None
+    MULTIMODAL_MODEL: Optional[str] = None
 
     # 远程 DeepSeek Chat，用来替换原来的文本故事模型
     DEEPSEEK_API_BASE: str = "https://api.deepseek.com"
@@ -29,6 +30,7 @@ class Settings(BaseSettings):
     HF_TOKEN: Optional[str] = None
     SD_MODEL_PATH: str = "dreamlike-art/dreamlike-diffusion-1.0"
     NO_PROXY: Optional[str] = None
+    LORA_DIR: str = "data/loras"
 
 
 settings = Settings()

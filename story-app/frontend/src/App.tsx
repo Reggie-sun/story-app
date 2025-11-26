@@ -1,10 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import Controls from './components/Controls'
-import Uploader from './components/Uploader'
-import { generateStory, generateImage } from './lib/api'
+import LoraTrainer from './components/LoraTrainer'
+import { generateStory, generateImage, listLoras } from './lib/api'
 
 const DEFAULT_STORY = '亚托克斯在符文大陆乱杀，整个符文之地都在他的暗裔屠刀之下颤抖。'
-const DEFAULT_NEGATIVE_PROMPT = 'blurry, low quality, low resolution, pixelated, bad anatomy, deformed, disfigured, extra limbs, missing fingers, ugly, distorted face, wrong proportions, poorly drawn, out of frame, watermark, text, signature, logo, cropped, artifacts, noise, oversaturated, underexposed'
+const DEFAULT_NEGATIVE_PROMPT = 'blurry, low quality, low resolution, pixelated, bad anatomy, deformed, disfigured, extra limbs, missing fingers, ugly, distorted face, wrong proportions, poorly drawn, out of frame, watermark, text, signature, logo, cropped, artifacts, noise, oversaturated, underexposed, foggy, haze, mist, smoky, low contrast, washed out, monochrome, abstract background, motion blur, soft focus, empty background, bokeh'
 
 function stripPagePrefix(text: string) {
   return text.replace(/^Page\s*\d+\s*(?:[:：\-–—\.]*)\s*/i, '').trim()
@@ -36,10 +36,10 @@ export default function App() {
   const [characterProfile, setCharacterProfile] = useState('')
   const [name, setName] = useState('亚托克斯')
   const [numPages, setNumPages] = useState(6)
-  const [words, setWords] = useState(120)
+  const [words, setWords] = useState(70)
   const [seed, setSeed] = useState<number | undefined>(undefined)
-  const [steps, setSteps] = useState(36)
-  const [scale, setScale] = useState(8)
+  const [steps, setSteps] = useState(18)
+  const [scale, setScale] = useState(3.5)
   const [busy, setBusy] = useState(false)
   const [pages, setPages] = useState<{ page: number; text: string }[]>([])
   const [blueprint, setBlueprint] = useState<string>('')
@@ -50,15 +50,10 @@ export default function App() {
   const [canonText, setCanonText] = useState('')
   const [canonError, setCanonError] = useState<string | null>(null)
   const [characterCanon, setCharacterCanon] = useState<Record<string, any> | undefined>(undefined)
-  const [useControlnet, setUseControlnet] = useState(true)
-  const [controlType, setControlType] = useState<'canny' | 'openpose' | 'depth' | 'lineart'>('canny')
-  const [controlStrength, setControlStrength] = useState(1)
-  const [cannyLow, setCannyLow] = useState(100)
-  const [cannyHigh, setCannyHigh] = useState(200)
-  const [characterPriority, setCharacterPriority] = useState<'upload' | 'text' | 'balanced'>('balanced')
   const [characterMode, setCharacterMode] = useState<'image' | 'text'>('text')
-  const [controlImage, setControlImage] = useState<string | undefined>(undefined)
-  const [autoCanonFromUpload, setAutoCanonFromUpload] = useState(false)
+  const [loraOptions, setLoraOptions] = useState<{ name: string; preview_image_base64?: string; trigger_token?: string }[]>([])
+  const [selectedLora, setSelectedLora] = useState<string>('')
+  const [loraScale, setLoraScale] = useState(0.85)
   const [error, setError] = useState<string | null>(null)
 
   const baseStoryReady = useMemo(
@@ -66,14 +61,9 @@ export default function App() {
     [inputText, name]
   )
   const hasCharacterProfile = characterProfile.trim().length > 0
-  const hasReferenceImage = Boolean(controlImage)
   const characterSourceReady = useMemo(() => {
-    if (characterMode === 'image') {
-      // 图片模式：只要上传了参考图就允许生成故事
-      return hasReferenceImage
-    }
     return hasCharacterProfile
-  }, [characterMode, hasCharacterProfile, hasReferenceImage])
+  }, [hasCharacterProfile])
   const canGenerateStory = baseStoryReady && characterSourceReady
 
   useEffect(() => {
@@ -83,6 +73,18 @@ export default function App() {
       setCanonText('')
     }
   }, [characterMode])
+
+  useEffect(() => {
+    async function fetchLoras() {
+      try {
+        const res = await listLoras()
+        setLoraOptions(res.items)
+      } catch (err) {
+        console.error('Failed to load lora list', err)
+      }
+    }
+    fetchLoras()
+  }, [])
 
   function parseCanonText(value: string) {
     setCanonText(value)
@@ -123,7 +125,7 @@ ${inputText}`.trim()
         input_text: storyPrompt,
         num_pages: numPages,
         target_words: words,
-        character_image_base64: controlImage ?? null,
+        character_image_base64: null,
         enable_canon_mode: characterMode === 'text' && enableCanon,
         character_canon: characterMode === 'text' && enableCanon ? characterCanon : undefined
       })
@@ -170,7 +172,6 @@ ${inputText}`.trim()
     }, {})
     setImageStatus(initialStatus)
     try {
-      const priorityForRequest = characterMode === 'image' ? 'upload' : 'text'
       for (const page of workPages) {
         console.log('Requesting image for page', page.page)
         try {
@@ -183,16 +184,10 @@ ${inputText}`.trim()
             steps,
             enable_canon_mode: characterMode === 'text' && enableCanon,
             character_canon: characterMode === 'text' && enableCanon ? characterCanon : undefined,
-            use_controlnet: useControlnet,
-            control_type: controlType,
-            control_strength: controlStrength,
-            canny_low: cannyLow,
-            canny_high: cannyHigh,
-            character_priority: priorityForRequest,
-            // Always pass the uploaded reference when in image mode or when ControlNet is on,
-            // so IP-Adapter/ControlNet can keep the character identity consistent.
-            control_image_base64: controlImage && (useControlnet || characterMode === 'image') ? controlImage : undefined,
-            character_mode: characterMode
+            reference_image_base64: undefined,
+            character_mode: characterMode,
+            lora_name: selectedLora || undefined,
+            lora_scale: selectedLora ? loraScale : 0
           })
           setPageImages(prev => ({
             ...prev,
@@ -232,31 +227,6 @@ ${inputText}`.trim()
       // error already captured
     } finally {
       setBusy(false)
-    }
-  }
-
-  function handleControlImageChange(dataUrl?: string) {
-    setControlImage(dataUrl)
-    if (dataUrl) {
-      if (characterMode === 'image') {
-        setUseControlnet(true)
-        setCharacterPriority('upload')
-        setControlStrength(prev => (prev < 1.2 ? 1.3 : prev))
-        setEnableCanon(false)
-        setCharacterCanon(undefined)
-        setCanonText('')
-        setCanonError(null)
-        setAutoCanonFromUpload(true)
-      } else {
-        setAutoCanonFromUpload(false)
-      }
-    } else if (autoCanonFromUpload) {
-      setAutoCanonFromUpload(false)
-      setEnableCanon(false)
-      setCharacterCanon(undefined)
-      setCanonText('')
-      setCharacterPriority('balanced')
-      setControlStrength(1)
     }
   }
 
@@ -312,72 +282,60 @@ ${inputText}`.trim()
         </div>
 
         <div className="rounded-2xl bg-white p-6 shadow space-y-4">
-          <h2 className="text-xl font-semibold">Step 2 · 上传角色图并一键生成</h2>
-          <div className="flex gap-4 text-sm">
-            <label className="flex items-center gap-2">
-              <input type="radio" value="text" checked={characterMode === 'text'} onChange={() => setCharacterMode('text')} />
-              纯文字设定
-            </label>
-            <label className="flex items-center gap-2">
-              <input type="radio" value="image" checked={characterMode === 'image'} onChange={() => setCharacterMode('image')} />
-              按上传图片设定角色
-            </label>
-          </div>
+          <h2 className="text-xl font-semibold">Step 2 · 文字设定直接生成</h2>
           <label className="block text-sm font-medium">Negative prompt
             <input className="mt-1 w-full rounded-md border px-3 py-2" value={negativePrompt} onChange={e => setNegativePrompt(e.target.value)} />
           </label>
           <div className="grid gap-4 md:grid-cols-2">
-            <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={useControlnet} onChange={e => setUseControlnet(e.target.checked)} />
-              Use ControlNet
-            </label>
-            <label className="text-sm">Character priority
-              <select className="mt-1 w-full rounded-md border px-3 py-2" value={characterPriority} onChange={e => setCharacterPriority(e.target.value as any)}>
-                <option value="upload">Upload</option>
-                <option value="text">Text</option>
-                <option value="balanced">Balanced</option>
+            <label className="text-sm">LoRA (可选)
+              <select
+                className="mt-1 w-full rounded-md border px-3 py-2"
+                value={selectedLora}
+                onChange={e => setSelectedLora(e.target.value)}
+              >
+                <option value="">不使用 LoRA</option>
+                {loraOptions.map(item => (
+                  <option key={item.name} value={item.name}>{item.name}</option>
+                ))}
               </select>
             </label>
-          </div>
-          {useControlnet && (
-            <div className="space-y-4">
-              <label className="text-sm">Control type
-                <select className="mt-1 w-full rounded-md border px-3 py-2" value={controlType} onChange={e => setControlType(e.target.value as any)}>
-                  <option value="canny">Canny</option>
-                  <option value="openpose">OpenPose</option>
-                  <option value="depth">Depth</option>
-                  <option value="lineart">Lineart</option>
-                </select>
-              </label>
-              <label className="text-sm">Control strength ({controlStrength.toFixed(2)})
-                <input className="mt-1 w-full" type="range" min={0.5} max={1.5} step={0.05} value={controlStrength} onChange={e => setControlStrength(parseFloat(e.target.value))} />
-              </label>
-              {controlType === 'canny' && (
-                <div className="grid gap-4 md:grid-cols-2">
-                  <label className="text-sm">Canny low
-                    <input className="mt-1 w-full rounded-md border px-3 py-2" type="number" value={cannyLow} onChange={e => setCannyLow(parseInt(e.target.value || '100'))} />
-                  </label>
-                  <label className="text-sm">Canny high
-                    <input className="mt-1 w-full rounded-md border px-3 py-2" type="number" value={cannyHigh} onChange={e => setCannyHigh(parseInt(e.target.value || '200'))} />
-                  </label>
-                </div>
-              )}
-              <div>
-                <p className="text-sm font-medium mb-2">Reference image（先点击这里上传角色）</p>
-                <Uploader onChange={handleControlImageChange} />
-                {controlImage && (
+            <label className="text-sm">LoRA 强度 ({loraScale.toFixed(2)})
+              <input
+                className="mt-1 w-full"
+                type="range"
+                min={0}
+                max={1.5}
+                step={0.05}
+                value={loraScale}
+                onChange={e => setLoraScale(parseFloat(e.target.value))}
+                disabled={!selectedLora}
+              />
+            </label>
+            {selectedLora && (
+              <div className="rounded-lg border bg-gray-50 p-3 space-y-1">
+                <p className="text-sm font-semibold">{selectedLora}</p>
+                {loraOptions.find(l => l.name === selectedLora)?.trigger_token && (
+                  <p className="text-xs text-gray-600">触发词：<span className="font-mono">{loraOptions.find(l => l.name === selectedLora)?.trigger_token}</span></p>
+                )}
+                {loraOptions.find(l => l.name === selectedLora)?.prompt && (
+                  <p className="text-xs text-gray-600">描述：{loraOptions.find(l => l.name === selectedLora)?.prompt}</p>
+                )}
+                {loraOptions.find(l => l.name === selectedLora)?.created_at && (
+                  <p className="text-2xs text-gray-400">创建：{loraOptions.find(l => l.name === selectedLora)?.created_at}</p>
+                )}
+                {loraOptions.find(l => l.name === selectedLora)?.preview_image_base64 ? (
                   <img
-                    src={controlImage}
-                    alt="Reference preview"
-                    className="mt-2 w-full max-w-md rounded-lg border shadow-sm"
+                    src={loraOptions.find(l => l.name === selectedLora)!.preview_image_base64}
+                    alt={selectedLora}
+                    className="w-full max-w-xs rounded-md border shadow-sm"
                   />
+                ) : (
+                  <p className="text-xs text-gray-400">无预览图</p>
                 )}
               </div>
-            </div>
-          )}
-          {characterMode === 'image' && !hasReferenceImage && (
-            <p className="text-xs text-orange-600">图片模式下必须上传角色参考图。</p>
-          )}
+            )}
+          </div>
+          <div className="space-y-4" />
           <div className="flex gap-4">
             <button
               className="rounded-lg bg-emerald-600 px-6 py-3 text-white text-base disabled:bg-emerald-300"
@@ -397,34 +355,49 @@ ${inputText}`.trim()
               {pages.map((p, idx) => {
                 const pageImage = pageImages[p.page]
                 const isTitle = idx === 0 && p.text.length <= 30
-              return (
-                <div key={p.page} className="rounded-xl border bg-gray-50 p-4 text-sm space-y-3">
-                  <p className={isTitle ? 'leading-relaxed text-lg font-semibold' : 'leading-relaxed'}>{p.text}</p>
-                  {!isTitle && pageImage ? (
-                    <figure className="rounded-lg overflow-hidden bg-white shadow">
+                return (
+                  <div key={p.page} className="rounded-xl border bg-gray-50 p-4 text-sm space-y-3">
+                    <p className={isTitle ? 'leading-relaxed text-lg font-semibold' : 'leading-relaxed'}>{p.text}</p>
+                    {!isTitle && pageImage ? (
+                      <figure className="rounded-lg overflow-hidden bg-white shadow max-w-3xl mx-auto">
                         <img
                           src={pageImage.src}
                           alt={pageImage.caption ?? `Page ${p.page}`}
-                          className="w-full h-auto"
+                          className="w-full h-auto max-h-[640px] object-cover"
                         />
                         <figcaption className="px-3 py-2 text-xs text-gray-500">
                           {pageImage.caption ?? `Page ${p.page}`}
                         </figcaption>
                       </figure>
                     ) : !isTitle && imageStatus[p.page] === 'error' ? (
-                      <p className="text-xs text-red-500">该段图片生成失败</p>
-                    ) : !isTitle ? (
-                      <p className="text-xs text-gray-400 italic">等待该段图片生成…</p>
-                    ) : null}
-                    {isTitle && pageImage && (
-                      <p className="text-xs text-gray-500 italic">标题不生成图片</p>
-                    )}
-                  </div>
-                )
-              })}
+                        <p className="text-xs text-red-500">该段图片生成失败</p>
+                      ) : !isTitle ? (
+                        <p className="text-xs text-gray-400 italic">等待该段图片生成…</p>
+                      ) : null}
+                      {isTitle && pageImage && (
+                        <p className="text-xs text-gray-500 italic">标题不生成图片</p>
+                      )}
+                    </div>
+                  )
+                })}
             </div>
           )}
           {error && <p className="text-sm text-red-500">{error}</p>}
+        </div>
+        <div className="rounded-2xl bg-white p-6 shadow space-y-4">
+          <h2 className="text-xl font-semibold">Step 3 · 训练 LoRA（上传多张角色图）</h2>
+          <p className="text-sm text-gray-600">准备至少 6-10 张同一角色的图，按需要调整步数与学习率，训练完成后可在上方选择使用。</p>
+          <LoraTrainer
+            onTrained={async name => {
+              setSelectedLora(name)
+              try {
+                const res = await listLoras()
+                setAvailableLoras(res.items.map(item => item.name))
+              } catch (err) {
+                console.error('刷新 LoRA 列表失败', err)
+              }
+            }}
+          />
         </div>
       </div>
     </div>

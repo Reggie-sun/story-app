@@ -179,7 +179,7 @@ async def generate_story(req: StoryRequest) -> StoryResponse:
     # 如果前端上传了角色参考图，优先尝试视觉模型（看图 + 写故事）；失败则优雅降级为纯文本模式
     if req.character_image_base64:
         prompt = f"""
-You are a story-writing model for children.
+You are a story-writing model.
 
 First analyze the character in the uploaded image:
 - hair color, eye color, outfit/armor, weapons, body shape, special traits.
@@ -197,28 +197,30 @@ Story setup from user:
 {req.input_text}
 """.strip()
 
-        vl_model = settings.OLLAMA_VL_MODEL or "qwen2.5-vl:7b"
-        try:
-            raw_story = await call_ollama_multimodal(
-                model=vl_model,
-                prompt=prompt,
-                images=[req.character_image_base64],
-            )
-            story_text, appearance_refs = unpack_model_output(raw_story)
-            page_texts = collect_story_pages(story_text, req.num_pages, req.character_name)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "Multimodal story generation failed, falling back to text-only model: %s",
-                exc,
-            )
-            story_text = ""
-            appearance_refs = None
-            page_texts = []
+        vl_model = settings.MULTIMODAL_MODEL or settings.OLLAMA_VL_MODEL
+        # 如果配置了 deepseek 的名字，暂不走本地 Ollama，多模态跳过，后续文本模型走 DeepSeek。
+        if vl_model and not vl_model.lower().startswith("deepseek"):
+            try:
+                raw_story = await call_ollama_multimodal(
+                    model=vl_model,
+                    prompt=prompt,
+                    images=[req.character_image_base64],
+                )
+                story_text, appearance_refs = unpack_model_output(raw_story)
+                page_texts = collect_story_pages(story_text, req.num_pages, req.character_name)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Multimodal story generation failed, falling back to text-only model: %s",
+                    exc,
+                )
+                story_text = ""
+                appearance_refs = None
+                page_texts = []
 
     # 下面是原来的文本模型 + 重试 + fallback 逻辑。
     system = SYSTEM_BASE.format(
         num_pages=req.num_pages,
-        wmin=max(req.target_words - 10, 40),
+        wmin=max(req.target_words - 10, 10),
         wmax=req.target_words + 10,
     )
     if req.enable_canon_mode and req.character_canon:

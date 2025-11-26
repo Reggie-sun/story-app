@@ -9,7 +9,7 @@ class StoryRequest(BaseModel):
     character_name: str = Field(..., description="主角姓名")
     input_text: str = Field(..., description="用户故事设定与内容")
     num_pages: int = Field(6, ge=2, le=10)
-    target_words: int = Field(120, ge=60, le=220)
+    target_words: int = Field(30, ge=10, le=50)
     character_image_base64: Optional[str] = Field(
         None,
         description="可选：角色参考图的 base64（data URL 或纯 base64）",

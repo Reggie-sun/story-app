@@ -11,7 +11,8 @@
         "--chromeArg=--no-sandbox",
         "--chromeArg=--disable-dev-shm-usage",
         "--chromeArg=--disable-crash-reporter",
-        "--chromeArg=--disable-breakpad"
+        "--chromeArg=--disable-breakpad",
+        "--chromeArg=---user-data-dir=/home/reggie/.cache/chrome-devtools-mcp/profile-2"
       ],
       "env": {
         "DEBUG": "mcp:*"
@@ -29,7 +30,8 @@
         "--chromeArg=--no-sandbox",
         "--chromeArg=--disable-dev-shm-usage",
         "--chromeArg=--disable-crash-reporter",
-        "--chromeArg=--disable-breakpad"
+        "--chromeArg=--disable-breakpad",
+        "--chromeArg=---user-data-dir=/home/reggie/.cache/chrome-devtools-mcp/profile-1"
       ],
       "env": {
         "DEBUG": "mcp:*"

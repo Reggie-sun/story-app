@@ -1,0 +1,50 @@
+[mcpServers."chrome-devtools"]
+command = "node"
+args = [
+  "/home/reggie/vscode_folder/MCP/chrome-devtools-mcp/build/src/index.js",
+  "--headless",
+  "--isolated",
+  "--logFile=/home/reggie/vscode_folder/story_gen/story-app/chrome-devtools-mcp.log",
+  "--executablePath=/usr/bin/google-chrome",
+  "--chromeArg=--no-sandbox",
+  "--chromeArg=--disable-dev-shm-usage",
+  "--chromeArg=--disable-crash-reporter",
+  "--chromeArg=--disable-breakpad",
+  "--chromeArg=---user-data-dir=/home/reggie/.cache/chrome-devtools-mcp/profile-2",
+]
+cwd = "/home/reggie/vscode_folder/MCP/chrome-devtools-mcp"
+
+[mcpServers."chrome-devtools".env]
+DEBUG = "mcp:*"
+
+[mcpServers."chrome-devtools-headless"]
+command = "node"
+args = [
+  "/home/reggie/vscode_folder/MCP/chrome-devtools-mcp/build/src/index.js",
+  "--headless",
+  "--isolated",
+  "--logFile=/home/reggie/vscode_folder/story_gen/story-app/chrome-devtools-headless-mcp.log",
+  "--executablePath=/usr/bin/google-chrome",
+  "--chromeArg=--no-sandbox",
+  "--chromeArg=--disable-dev-shm-usage",
+  "--chromeArg=--disable-crash-reporter",
+  "--chromeArg=--disable-breakpad",
+  "--chromeArg=---user-data-dir=/home/reggie/.cache/chrome-devtools-mcp/profile-1",
+]
+cwd = "/home/reggie/vscode_folder/MCP/chrome-devtools-mcp"
+
+[mcpServers."chrome-devtools-headless".env]
+DEBUG = "mcp:*"
+
+[mcpServers."consult-llm-mcp"]
+command = "npx"
+args = ["-y", "consult-llm-mcp@latest"]
+
+[mcpServers.rolldev]
+command = "npx"
+args = ["-y", "@disrex/rolldev-mcp-server"]
+
+[mcpServers."system-monitor"]
+command = "/home/reggie/miniconda3/envs/mcp-monitor/bin/python"
+args = ["/home/reggie/vscode_folder/MCP/mcp-system-monitor/mcp_system_monitor_server.py"]
+cwd = "/home/reggie/vscode_folder/MCP/mcp-system-monitor"

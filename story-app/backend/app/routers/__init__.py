@@ -1,3 +1,3 @@
-from . import docs, health, image, story
+from . import docs, health, image, lora, story
 
-__all__ = ["docs", "health", "image", "story"]
+__all__ = ["docs", "health", "image", "lora", "story"]

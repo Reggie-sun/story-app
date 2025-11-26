@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends
+from fastapi import HTTPException, status
 
 from ..deps import Resources, get_resources
 from ..models.image import ImageRequest, ImageResponse
@@ -13,4 +14,11 @@ async def generate_image_route(
     req: ImageRequest,
     res: Resources = Depends(get_resources),
 ) -> ImageResponse:
-    return await generate_image(req, res)
+    try:
+        return await generate_image(req, res)
+    except ValueError as err:
+        # Surface input/usage errors as 400 instead of 500.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(err),
+        ) from err

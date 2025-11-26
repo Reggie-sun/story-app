@@ -10,11 +10,13 @@ __pycache__/
 *.pyc
 
 # Env and local config
-.env
-.env.*
+
 
 # Logs and dumps
 *.log
 
 # OS / editor
 .DS_Store
+
+# Local training data / artifacts
+story-app/backend/data/

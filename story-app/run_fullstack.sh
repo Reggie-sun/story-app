@@ -4,9 +4,18 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_DIR="$ROOT_DIR/backend"
 FRONTEND_DIR="$ROOT_DIR/frontend"
-BACKEND_PORT=8004
-FRONTEND_PORT=5174
-FRONTEND_API_BASE="${FRONTEND_API_BASE:-http://localhost:${BACKEND_PORT}/api}"
+
+# 读取根目录 .env 覆盖默认配置（如 PORT/BACKEND_PORT/FRONTEND_PORT/VITE_API_BASE_URL 等）
+if [ -f "$ROOT_DIR/.env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "$ROOT_DIR/.env"
+  set +a
+fi
+
+BACKEND_PORT=${BACKEND_PORT:-${PORT:-8004}}
+FRONTEND_PORT=${FRONTEND_PORT:-5174}
+FRONTEND_API_BASE="${FRONTEND_API_BASE:-${VITE_API_BASE_URL:-http://localhost:${BACKEND_PORT}/api}}"
 
 # Kill any process that is still holding GPU memory.
 clean_gpu() {
@@ -49,7 +58,7 @@ kill_port "$FRONTEND_PORT"
 echo "Starting backend on $BACKEND_PORT..."
 (
   cd "$BACKEND_DIR"
-  ./run_dev.sh
+  PORT="$BACKEND_PORT" ./run_dev.sh
 ) &
 BACK_PID=$!
 

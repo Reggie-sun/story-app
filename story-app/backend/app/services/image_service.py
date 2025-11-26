@@ -4,17 +4,18 @@ import asyncio
 import base64
 import gc
 import os
+import json
 import random
 from io import BytesIO
 from pathlib import Path
 from typing import Dict, Optional, Tuple
-
-import numpy as np
 from PIL import Image, ImageDraw, ImageOps
+
+import httpx
 
 from ..config import settings
 from ..deps import Resources
-from ..models.image import ControlType, ImageRequest, ImageResponse
+from ..models.image import ImageRequest, ImageResponse
 
 # Environment knobs should be set before importing torch/diffusers
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
@@ -22,54 +23,103 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
 os.environ.setdefault("HF_HUB_CACHE", str(Path.home() / ".cache/huggingface"))
 
+from diffusers import DiffusionPipeline, StableDiffusionPipeline, StableDiffusionXLPipeline
 try:
-    import cv2
-except Exception:  # pragma: no cover - optional dependency
-    cv2 = None
-
-try:
-    from controlnet_aux import LineartDetector, OpenposeDetector, ZoeDetector
-except Exception:  # pragma: no cover - optional dependency
-    LineartDetector = OpenposeDetector = ZoeDetector = None
-
-from diffusers import (
-    AutoPipelineForText2Image,
-    ControlNetModel,
-    DiffusionPipeline,
-    StableDiffusionControlNetPipeline,
-    StableDiffusionPipeline,
-    StableDiffusionXLControlNetPipeline,
-)
-try:
-    from diffusers import StableDiffusionPipeline as LegacyStableDiffusionPipeline
+    from diffusers import AttnProcessor2_0, XFormersAttnProcessor, SlicedAttnProcessor  # type: ignore
 except Exception:  # pragma: no cover
-    LegacyStableDiffusionPipeline = None
-try:
-    from diffusers import StableDiffusionXLPipeline
-except Exception:  # pragma: no cover
-    StableDiffusionXLPipeline = None
+    AttnProcessor2_0 = None  # type: ignore
+    XFormersAttnProcessor = None  # type: ignore
+    SlicedAttnProcessor = None  # type: ignore
 import torch
+import torch.nn.functional as F
 
 
-QUALITY_PREFIX = "masterpiece, best quality, highly detailed, vibrant lighting, cinematic"
-CHARACTER_ENFORCEMENT = (
-    "Same character every image, consistent facial proportions, symmetrical eyes, natural anatomy, five fingers per hand, no extra limbs."
-)
+QUALITY_PREFIX = "masterpiece, high detail, cinematic lighting"
+CHARACTER_ENFORCEMENT = "same character, consistent face, correct anatomy, five fingers"
 DEFAULT_NEGATIVE_PROMPT = (
-    "low quality, worst quality, bad anatomy, deformed, disfigured, mutated hands, extra limbs, duplicate person, more than one character, off-model, doll-like face, watermark, text, signature, out of frame"
+    "low quality, bad anatomy, deformed, wrong perspective, extra limbs, missing fingers, cropped, blur, low resolution, watermark, text, signature, overexposed, underexposed, monochrome, haze, fog, noise"
 )
-COMPOSITION_HINT = (
-    "Wide cinematic establishing shot, panoramic framing that captures the entire scene, consistent environment across every page"
-)
-DETAIL_MAXIMIZER_HINT = (
-    "Depict every key action, object, and environmental detail from the scene so the illustration reflects the full story moment"
-)
-FRONT_VIEW_HINT = (
-    "Character faces the camera; keep the face and eyes visible (no back view, no over-the-shoulder only, no character facing away)"
-)
-CONTROLNET_DEFAULT_PATH = Path("/home/reggie/ComfyUI/models/controlnet/controlnet-sdxl-canny.safetensors")
-# IP-Adapter 默认使用官方仓库，若要自定义可通过环境变量覆盖：
-# IP_ADAPTER_REPO, IP_ADAPTER_SUBFOLDER, IP_ADAPTER_WEIGHT, IP_ADAPTER_IMAGE_ENCODER_FOLDER
+# Keep defaults minimal and story-agnostic; scene_text/blueprint provide the specific content.
+COMPOSITION_HINT = "clear composition, subject stands out"
+STORY_SCENE_HINT = "key action and setting tags only"
+CAMERA_VARIETY_HINT = "wide or medium shot, face visible"
+VISIBILITY_HINT = "clean visibility, avoid fog or smoke"
+DETAIL_MAXIMIZER_HINT = "show important objects and actions"
+FRONT_VIEW_HINT = "single hero, identifiable face"
+SCENE_ENV_HINT = "moody battlefield, ruins, sparks, smoke wisps, moonlight sky, depth and scale"
+MACRO_ENV_HINT = "epic wide vista, distant ruins, looming mountains, stormy sky, scale and depth"
+
+
+def _trim_text(text: str, max_words: int, max_chars: int) -> str:
+    """
+    Trim by words (for英文) 与字符数（对中文也生效），避免超过 CLIP 长度。
+    """
+    if not text:
+        return text
+    cleaned = text.replace("\n", " ").strip()
+    parts = cleaned.split()
+    if len(parts) > max_words:
+        cleaned = " ".join(parts[:max_words])
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars]
+    return cleaned
+
+
+def _compress_scene_tags(scene_text: str, max_chars: int = 120) -> str:
+    """
+    将故事段落压缩成简短标签，去除多余标点，只取前若干字符。
+    适用于中文段落，避免 CLIP 超长。
+    """
+    if not scene_text:
+        return ""
+    # 保留中英文和数字，用空格替换常见标点
+    text = scene_text.replace("，", " ").replace("。", " ").replace("！", " ").replace("？", " ")
+    text = text.replace(",", " ").replace(".", " ").replace("!", " ").replace("?", " ")
+    text = text.strip()
+    if len(text) > max_chars:
+        text = text[:max_chars]
+    return text
+
+
+def _condense_scene_with_llm(scene_text: str, blueprint: str) -> Optional[str]:
+    """
+    使用 LLM 将故事段落压缩为英文逗号分隔的短语，要保证故事的完整性（<=40词），若 LLM 配置缺失则返回 None。
+    """
+    api_key = settings.DEEPSEEK_API_KEY
+    api_base = settings.DEEPSEEK_API_BASE or "https://api.deepseek.com"
+    model = settings.DEEPSEEK_MODEL or "deepseek-chat"
+    if not api_key:
+        return None
+    prompt = f"""
+你是图像提示词压缩助手。
+请用英文逗号短语（<=40词）概括场景，不要完整句子：
+- 保留主角外观/动作/场景/光线/氛围
+- 只保留单个主角
+
+角色蓝本: {blueprint}
+场景: {scene_text}
+"""
+    try:
+        resp = httpx.post(
+            f"{api_base.rstrip('/')}/v1/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+            },
+            timeout=15.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        choices = data.get("choices") or []
+        if choices:
+            content = choices[0].get("message", {}).get("content", "")
+            if content:
+                return _trim_text(content, max_words=40, max_chars=200)
+    except Exception:
+        return None
+    return None
 IP_ADAPTER_PATH = Path("/home/reggie/ComfyUI/models/ipadapter/sdxl_models/ip-adapter-plus-face_sdxl_vit-h/ip-adapter-plus-face_sdxl_vit-h.safetensors")
 
 APPEARANCE_LEXICON = [
@@ -113,6 +163,8 @@ def _add_safe(allowed_set: set[str], word: Optional[str]):
 
 
 def _maybe_load_ip_adapter(pipe):
+    if getattr(pipe, "_ip_adapter_loaded", False):
+        return
     setattr(pipe, "_ip_adapter_loaded", False)
     if not hasattr(pipe, "load_ip_adapter"):
         print("Pipeline has no load_ip_adapter method; skipping IP-Adapter.")
@@ -151,6 +203,194 @@ def _ip_adapter_enabled(pipe) -> bool:
     return bool(getattr(pipe, "_ip_adapter_loaded", False))
 
 
+def _ip_adapter_target_size(processor, image_encoder) -> Tuple[Optional[int], Optional[int]]:
+    target_h = target_w = None
+    size = getattr(processor, "size", None)
+    if isinstance(size, dict):
+        target_h = size.get("height") or size.get("shortest_edge")
+        target_w = size.get("width") or size.get("shortest_edge")
+    elif isinstance(size, (list, tuple)):
+        target_h = target_w = size[0] if size else None
+    elif isinstance(size, (int, float)):
+        target_h = target_w = int(size)
+    crop_size = getattr(processor, "crop_size", None)
+    if isinstance(crop_size, dict):
+        target_h = target_h or crop_size.get("height")
+        target_w = target_w or crop_size.get("width")
+    enc_cfg = getattr(image_encoder, "config", None)
+    enc_image_size = getattr(enc_cfg, "image_size", None)
+    if enc_image_size is None and enc_cfg is not None:
+        vision_cfg = getattr(enc_cfg, "vision_config", None)
+        if vision_cfg is not None:
+            enc_image_size = getattr(vision_cfg, "image_size", None)
+    if enc_image_size is not None:
+        target_h = target_h or enc_image_size
+        target_w = target_w or enc_image_size
+    if target_h is not None and target_w is None:
+        target_w = target_h
+    if target_w is not None and target_h is None:
+        target_h = target_w
+    if target_h is not None and target_w is not None:
+        return int(target_h), int(target_w)
+    return None, None
+
+
+def _maybe_resize_pixel_values(pixel_values, processor, image_encoder):
+    target_h, target_w = _ip_adapter_target_size(processor, image_encoder)
+    if (
+        target_h is not None
+        and target_w is not None
+        and hasattr(pixel_values, "shape")
+        and pixel_values.dim() == 4
+    ):
+        h, w = pixel_values.shape[-2:]
+        if h != target_h or w != target_w:
+            pixel_values = F.interpolate(
+                pixel_values,
+                size=(target_h, target_w),
+                mode="bilinear",
+                align_corners=False,
+            )
+    return pixel_values
+
+
+def _format_ip_adapter_embeds(
+    embeds,
+    encoder_dim: Optional[int],
+    guidance_scale: float,
+    num_images_per_prompt: int,
+    device,
+    dtype,
+    num_ip_adapters: Optional[int] = None,
+):
+    """
+    确保 ip_adapter_image_embeds 满足 diffusers 对 SDXL 的形状要求：
+    - 必须是 list
+    - 每个元素 ndim 为 3/4
+    - 若开启 CFG（guidance_scale>1），首维需要包含 negative/positive 两份
+    """
+    do_cfg = (guidance_scale or 1.0) > 1.0
+    if isinstance(embeds, torch.Tensor):
+        embed_list = [embeds]
+    elif isinstance(embeds, (list, tuple)):
+        embed_list = list(embeds)
+    else:
+        raise RuntimeError(f"Unsupported IP-Adapter embeds type: {type(embeds)}")
+    formatted = []
+    for emb in embed_list:
+        if emb is None:
+            continue
+        emb = emb.to(device=device, dtype=dtype)
+        if emb.dim() == 2:
+            # (B, D) -> (B, 1, D)
+            emb = emb.unsqueeze(1)
+        elif emb.dim() == 3:
+            # (B, T, D) -> (B, 1, T, D) so MultiIPAdapter sees (batch, num_images, seq, dim)
+            emb = emb.unsqueeze(1)
+        elif emb.dim() != 4:
+            raise RuntimeError(f"Unexpected IP-Adapter embed rank: {emb.dim()}")
+        if encoder_dim and emb.shape[-1] != encoder_dim:
+            if emb.shape[-1] > encoder_dim:
+                emb = emb[..., :encoder_dim]
+            else:
+                pad = torch.zeros(
+                    *emb.shape[:-1],
+                    encoder_dim - emb.shape[-1],
+                    device=emb.device,
+                    dtype=emb.dtype,
+                )
+                emb = torch.cat([emb, pad], dim=-1)
+        if num_images_per_prompt and num_images_per_prompt > 1:
+            repeat_shape = [num_images_per_prompt] + [1] * (emb.dim() - 1)
+            emb = emb.repeat(*repeat_shape)
+        if do_cfg:
+            expected = max(2 * num_images_per_prompt, 2)
+            # 若已包含正/负两份就不再重复拼接
+            if emb.shape[0] >= expected:
+                formatted.append(emb)
+                continue
+            neg = torch.zeros_like(emb)
+            emb = torch.cat([neg, emb], dim=0)
+        formatted.append(emb)
+    if not formatted:
+        raise RuntimeError("No IP-Adapter embeds produced")
+    if num_ip_adapters:
+        if len(formatted) == 1 and num_ip_adapters > 1:
+            formatted = [formatted[0].clone() for _ in range(num_ip_adapters)]
+        elif len(formatted) > num_ip_adapters:
+            formatted = formatted[:num_ip_adapters]
+    return formatted
+
+
+def _encode_ip_adapter_embeds(pipe, image, guidance_scale: float, num_images_per_prompt: int):
+    processor = (
+        getattr(pipe, "ip_adapter_image_processor", None)
+        or getattr(pipe, "image_processor", None)
+        or getattr(getattr(pipe, "_ip_base_pipe", None), "image_processor", None)
+    )
+    image_encoder = getattr(pipe, "image_encoder", None) or getattr(
+        getattr(pipe, "_ip_base_pipe", None), "image_encoder", None
+    )
+    if processor is None or image_encoder is None:
+        raise RuntimeError("No image encoder available to build IP-Adapter embeds")
+
+    # preprocess 返回 list/tensor，统一叠成 (B,C,H,W)
+    pre = processor.preprocess(image)
+    if isinstance(pre, dict) and "pixel_values" in pre:
+        pixel_values = pre["pixel_values"]
+    else:
+        pixel_values = pre
+    if isinstance(pixel_values, list):
+        pixel_values = torch.stack(pixel_values, dim=0)
+    elif hasattr(pixel_values, "dim") and pixel_values.dim() == 3:
+        pixel_values = pixel_values.unsqueeze(0)
+
+    device = getattr(pipe, "device", None) or getattr(pipe, "_execution_device", None)
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    pixel_values = pixel_values.to(device=device, dtype=pipe.unet.dtype)
+    pixel_values = _maybe_resize_pixel_values(pixel_values, processor, image_encoder)
+
+    try:
+        outputs = image_encoder(pixel_values, output_hidden_states=True)
+    except Exception:
+        outputs = image_encoder(pixel_values)
+
+    embeds_raw = None
+    hidden_states = getattr(outputs, "hidden_states", None)
+    if isinstance(hidden_states, (list, tuple)) and hidden_states:
+        embeds_raw = hidden_states[-2]
+    if embeds_raw is None:
+        embeds_raw = getattr(outputs, "image_embeds", None)
+    if embeds_raw is None:
+        embeds_raw = outputs[0] if isinstance(outputs, (list, tuple)) else outputs
+
+    encoder_dim = None
+    num_ip_adapters = None
+    ip_proj = getattr(getattr(pipe, "unet", None), "encoder_hid_proj", None)
+    proj_layers = getattr(ip_proj, "image_projection_layers", None) if ip_proj is not None else None
+    if proj_layers:
+        num_ip_adapters = len(proj_layers)
+        first_layer = proj_layers[0]
+        encoder_dim = (
+            getattr(getattr(first_layer, "proj_in", None), "in_features", None)
+            or getattr(first_layer, "in_features", None)
+        )
+    if encoder_dim is None:
+        unet_cfg = getattr(getattr(pipe, "unet", None), "config", None)
+        encoder_dim = getattr(unet_cfg, "encoder_hid_dim", None) or getattr(unet_cfg, "cross_attention_dim", None)
+
+    return _format_ip_adapter_embeds(
+        embeds_raw,
+        encoder_dim,
+        guidance_scale,
+        num_images_per_prompt,
+        device=device,
+        dtype=pipe.unet.dtype,
+        num_ip_adapters=num_ip_adapters,
+    )
+
+
 def _allowed_terms_en(canon: Dict) -> set[str]:
     allowed = set()
     if not canon:
@@ -172,28 +412,57 @@ def _allowed_terms_en(canon: Dict) -> set[str]:
     return allowed
 
 
-def _require(module, message: str):
-    if module is None:
-        raise RuntimeError(message)
+def _configure_attention(pipe):
+    """
+    Choose attention processor以平衡速度/显存:
+    ATTENTION_TYPE env: flash | xformers | sdpa (default) | sliced
+    - flash: enabling PyTorch Flash SDP kernels (torch>=2) + AttnProcessor2_0
+    """
+    attn_type = os.getenv("ATTENTION_TYPE", "sdpa").lower()
+    proc = None
+    if attn_type == "xformers" and XFormersAttnProcessor is not None:
+        try:
+            proc = XFormersAttnProcessor()
+        except Exception:
+            proc = None
+    if attn_type == "flash":
+        try:
+            torch.backends.cuda.enable_flash_sdp(True)
+            torch.backends.cuda.enable_math_sdp(False)
+            torch.backends.cuda.enable_mem_efficient_sdp(False)
+        except Exception:
+            pass
+    if proc is None and attn_type in {"flash", "sdpa", "default", "xformers"} and AttnProcessor2_0 is not None:
+        proc = AttnProcessor2_0()
+    if proc is None and attn_type == "sliced" and SlicedAttnProcessor is not None:
+        try:
+            proc = SlicedAttnProcessor(slice_size=2)
+        except Exception:
+            proc = None
+    if proc is None:
+        return
+    unet = getattr(pipe, "unet", None)
+    if unet is None:
+        return
+    try:
+        unet.set_attn_processor(proc)
+    except Exception:
+        pass
 
 
 def _optimize_pipe_memory(pipe):
-    try:
-        pipe.enable_attention_slicing()
-    except Exception:
-        pass
-    try:
-        pipe.enable_vae_slicing()
-    except Exception:
-        pass
-    try:
-        pipe.enable_vae_tiling()
-    except Exception:
-        pass
-    try:
-        pipe.enable_xformers_memory_efficient_attention()
-    except Exception:
-        pass
+    _configure_attention(pipe)
+    for fn_name in (
+        "enable_vae_slicing",
+        "enable_vae_tiling",
+    ):
+        fn = getattr(pipe, fn_name, None)
+        if fn is None:
+            continue
+        try:
+            fn()
+        except Exception:
+            pass
 
 
 def _cuda_post_step_cleanup():
@@ -227,41 +496,9 @@ def _release_pipeline(pipe):
         _cuda_post_step_cleanup()
 
 
-def canny_edges(img: Image.Image, low: int = 100, high: int = 200) -> Image.Image:
-    _require(cv2, "ControlNet Canny requires opencv-python installed")
-    gray = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2GRAY)
-    edges = cv2.Canny(gray, low, high)
-    edges = cv2.cvtColor(edges, cv2.COLOR_GRAY2RGB)
-    return Image.fromarray(edges)
-
-
-def openpose_map(img: Image.Image) -> Image.Image:
-    global _OPENPOSE_DETECTOR
-    _require(OpenposeDetector, "ControlNet OpenPose requires controlnet-aux")
-    if _OPENPOSE_DETECTOR is None:
-        _OPENPOSE_DETECTOR = OpenposeDetector.from_pretrained("lllyasviel/ControlNet")
-    return _OPENPOSE_DETECTOR(img)
-
-
-def depth_map(img: Image.Image) -> Image.Image:
-    global _DEPTH_DETECTOR
-    _require(ZoeDetector, "ControlNet Depth requires controlnet-aux")
-    if _DEPTH_DETECTOR is None:
-        _DEPTH_DETECTOR = ZoeDetector.from_pretrained("lllyasviel/Annotators")
-    return _DEPTH_DETECTOR(img)
-
-
-def lineart_map(img: Image.Image) -> Image.Image:
-    global _LINEART_DETECTOR
-    _require(LineartDetector, "ControlNet Lineart requires controlnet-aux")
-    if _LINEART_DETECTOR is None:
-        _LINEART_DETECTOR = LineartDetector.from_pretrained("lllyasviel/Annotators")
-    return _LINEART_DETECTOR(img)
-
-
 def preprocess_reference_image(img: Image.Image, target: int = 768) -> Image.Image:
     """
-    Normalize reference uploads for IP-Adapter + ControlNet:
+    Normalize reference uploads for IP-Adapter:
     - Convert to RGB
     - Center-crop to square
     - Resize to target resolution (best between 512-1024)
@@ -279,188 +516,6 @@ def preprocess_reference_image(img: Image.Image, target: int = 768) -> Image.Ima
 def is_sdxl_pipe(pipe) -> bool:
     name = type(pipe).__name__.lower()
     return "xl" in name or "sdxlpipeline" in name
-
-
-def load_controlnet_for_base(base_pipe, control_type: str = "canny", token: Optional[str] = None):
-    control_type = control_type.lower()
-    is_xl = is_sdxl_pipe(base_pipe)
-    model_map_xl = {
-        "canny": "diffusers/controlnet-canny-sdxl-1.0",
-        "openpose": "diffusers/controlnet-openpose-sdxl-1.0",
-        "depth": "diffusers/controlnet-depth-sdxl-1.0",
-        "lineart": "diffusers/controlnet-lineart-sdxl-1.0",
-    }
-    model_map_15 = {
-        "canny": "lllyasviel/sd-controlnet-canny",
-        "openpose": "lllyasviel/sd-controlnet-openpose",
-        "depth": "lllyasviel/sd-controlnet-depth",
-        "lineart": "lllyasviel/sd-controlnet-lineart",
-    }
-
-    override_candidates = [
-        os.getenv(f"CONTROLNET_{control_type.upper()}_PATH"),
-        os.getenv("CONTROLNET_MODEL_PATH"),
-        str(CONTROLNET_DEFAULT_PATH),
-    ]
-    override_path = None
-    override_error: Optional[Exception] = None
-    for candidate in override_candidates:
-        if not candidate:
-            continue
-        candidate_path = Path(candidate).expanduser()
-        if not candidate_path.exists():
-            continue
-        override_path = candidate_path
-        break
-
-    model_id = (model_map_xl if is_xl else model_map_15).get(control_type)
-
-    if override_path is not None:
-        try:
-            if override_path.is_file():
-                # Local single-file checkpoint (e.g., .safetensors) — keep it offline.
-                controlnet = ControlNetModel.from_single_file(
-                    str(override_path),
-                    dtype=torch.float16,
-                    local_files_only=True,
-                )
-            else:
-                controlnet = ControlNetModel.from_pretrained(
-                    str(override_path),
-                    torch_dtype=torch.float16,
-                    local_files_only=True,
-                )
-            model_id = str(override_path)
-        except Exception as exc:
-            override_error = exc
-            controlnet = None
-    else:
-        controlnet = None
-
-    if controlnet is None:
-        if model_id is None:
-            raise ValueError(f"Unsupported control_type: {control_type}")
-        try:
-            controlnet = ControlNetModel.from_pretrained(
-                model_id,
-                torch_dtype=torch.float16,
-                use_auth_token=token,
-            )
-        except Exception as exc:
-            if override_error is not None:
-                raise RuntimeError(
-                    "Unable to load ControlNet. Both custom path and default models failed."
-                ) from override_error
-            raise exc
-
-    if is_xl:
-        pipe = StableDiffusionXLControlNetPipeline(
-            vae=base_pipe.vae,
-            text_encoder=base_pipe.text_encoder,
-            text_encoder_2=getattr(base_pipe, "text_encoder_2", None),
-            tokenizer=base_pipe.tokenizer,
-            tokenizer_2=getattr(base_pipe, "tokenizer_2", None),
-            unet=base_pipe.unet,
-            controlnet=controlnet,
-            scheduler=base_pipe.scheduler,
-            feature_extractor=getattr(base_pipe, "feature_extractor", None),
-            image_encoder=getattr(base_pipe, "image_encoder", None),
-        )
-    else:
-        pipe = StableDiffusionControlNetPipeline(
-            vae=base_pipe.vae,
-            text_encoder=base_pipe.text_encoder,
-            tokenizer=base_pipe.tokenizer,
-            unet=base_pipe.unet,
-            controlnet=controlnet,
-            scheduler=base_pipe.scheduler,
-            safety_checker=getattr(base_pipe, "safety_checker", None),
-            feature_extractor=getattr(base_pipe, "feature_extractor", None),
-        )
-
-    if hasattr(base_pipe, "_execution_device"):
-        target_device = getattr(base_pipe, "_execution_device", None)
-        if target_device is not None:
-            try:
-                pipe = pipe.to(target_device)
-            except RuntimeError as exc:
-                # GPU 显存不够时，自动退回 CPU，宁可慢一点也不要直接报错中断。
-                msg = str(exc).lower()
-                if "cuda out of memory" in msg or "not enough memory" in msg:
-                    print("ControlNet pipe CUDA OOM, falling back to CPU.")
-                    pipe = pipe.to("cpu")
-                else:
-                    raise
-
-    _optimize_pipe_memory(pipe)
-    _maybe_load_ip_adapter(pipe)
-    try:
-        if os.getenv("SD_CPU_OFFLOAD", "0").lower() in {"1", "true", "yes"}:
-            pipe.enable_model_cpu_offload()
-    except Exception:
-        pass
-
-    return pipe, model_id
-
-
-def prepare_control_image(
-    pil_image: Image.Image,
-    control_type: str,
-    canny_low: int = 100,
-    canny_high: int = 200,
-) -> Image.Image:
-    ct = control_type.lower()
-    if ct == "canny":
-        return canny_edges(pil_image, canny_low, canny_high)
-    if ct == "openpose":
-        return openpose_map(pil_image)
-    if ct == "depth":
-        return depth_map(pil_image)
-    if ct == "lineart":
-        return lineart_map(pil_image)
-    raise ValueError(f"Unsupported control_type: {control_type}")
-
-
-def generate_with_controlnet(
-    pipe_with_cn,
-    prompt: str,
-    negative_prompt: str,
-    control_image: Image.Image,
-    seed: int,
-    steps: int = 30,
-    guidance_scale: float = 6.0,
-    width: Optional[int] = None,
-    height: Optional[int] = None,
-    controlnet_conditioning_scale: float = 1.0,
-    ip_adapter_image: Optional[Image.Image] = None,
-    ip_adapter_scale: float = 0.7,
-):
-    device_type = (
-        pipe_with_cn.device.type
-        if hasattr(pipe_with_cn, "device") and hasattr(pipe_with_cn.device, "type")
-        else ("cuda" if torch.cuda.is_available() else "cpu")
-    )
-    generator = torch.Generator(device_type).manual_seed(int(seed) & 0xFFFFFFFF)
-    kwargs = dict(
-        prompt=prompt,
-        negative_prompt=negative_prompt or None,
-        image=control_image,
-        num_inference_steps=steps,
-        guidance_scale=guidance_scale,
-        generator=generator,
-        controlnet_conditioning_scale=controlnet_conditioning_scale,
-    )
-    if ip_adapter_image is not None:
-        kwargs["ip_adapter_image"] = ip_adapter_image
-        kwargs["ip_adapter_scale"] = ip_adapter_scale
-    if width is not None and height is not None:
-        kwargs.update(width=width, height=height)
-    with torch.inference_mode():
-        result = pipe_with_cn(**kwargs)
-        image = result.images[0]
-        del result
-    _cuda_post_step_cleanup()
-    return image
 
 
 def infer_pipeline_target_size(pipe) -> Optional[Tuple[int, int]]:
@@ -507,6 +562,22 @@ def resize_image_to_model(image: Image.Image, target_size: Optional[Tuple[int, i
     return ImageOps.fit(image, (width, height), method=RESAMPLE_METHOD)
 
 
+def clamp_size_to_max_side(
+    target_size: Optional[Tuple[int, int]],
+    max_side: Optional[int],
+) -> Optional[Tuple[int, int]]:
+    if not target_size or not max_side or max_side <= 0:
+        return target_size
+    width, height = target_size
+    side = max(width, height)
+    if side <= max_side:
+        return target_size
+    scale = max_side / float(side)
+    new_w = max(int(width * scale), 64)
+    new_h = max(int(height * scale), 64)
+    return new_w, new_h
+
+
 def load_sd_pipe():
     model_hint = os.getenv("SD_MODEL_PATH", settings.SD_MODEL_PATH)
     model_path = Path(model_hint).expanduser()
@@ -516,41 +587,55 @@ def load_sd_pipe():
         or os.getenv("HUGGINGFACE_HUB_TOKEN")
         or os.getenv("HF_TOKEN")
     )
+    dtype = torch.float16 if torch.cuda.is_available() else torch.float32
 
+    pipe = None
     if model_path.is_file() and model_path.suffix in {".safetensors", ".ckpt"}:
-        loader_cls = next(
-            (
-                cls
-                for cls in (
-                    StableDiffusionXLPipeline,
-                    StableDiffusionPipeline,
-                    DiffusionPipeline,
-                    LegacyStableDiffusionPipeline,
+        loader_candidates = [StableDiffusionXLPipeline, StableDiffusionPipeline, DiffusionPipeline]
+        last_error = None
+        for cls in loader_candidates:
+            if cls is None or not hasattr(cls, "from_single_file"):
+                continue
+            try:
+                pipe = cls.from_single_file(
+                    str(model_path),
+                    torch_dtype=dtype,
+                    local_files_only=True,
+                    use_safetensors=True,
+                    token=token or None,
                 )
-                if cls is not None and hasattr(cls, "from_single_file")
-            ),
-            None,
-        )
-        if loader_cls is None:
-            raise RuntimeError(
-                "Current diffusers version does not support from_single_file."
-            )
-        pipe = loader_cls.from_single_file(
-            str(model_path),
-            torch_dtype=torch.float16,
-            local_files_only=True,
-            use_safetensors=True,
-        )
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+        if pipe is None:
+            raise RuntimeError("Unable to load Stable Diffusion pipeline from single file") from last_error
     else:
         local_only = model_path.exists()
         model_id = str(model_path) if local_only else settings.SD_MODEL_PATH
-        pipe = AutoPipelineForText2Image.from_pretrained(
-            model_id,
-            dtype=torch.float16,
-            use_auth_token=token or None,
-            local_files_only=local_only,
-            use_safetensors=True,
-        )
+        loader_candidates = [StableDiffusionXLPipeline, StableDiffusionPipeline]
+        last_error = None
+        for cls in loader_candidates:
+            if cls is None:
+                continue
+            try:
+                pipe = cls.from_pretrained(
+                    model_id,
+                    torch_dtype=dtype,
+                    token=token or None,
+                    local_files_only=local_only,
+                    use_safetensors=True,
+                )
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+        if pipe is None:
+            pipe = DiffusionPipeline.from_pretrained(
+                model_id,
+                torch_dtype=dtype,
+                token=token or None,
+                local_files_only=local_only,
+                use_safetensors=True,
+            )
 
     try:
         from diffusers import EulerAncestralDiscreteScheduler
@@ -606,52 +691,71 @@ def canon_to_visual_snippet(canon: Dict) -> str:
     return "; ".join(bits)
 
 
+def _trim_text(text: str, max_words: int, max_chars: int) -> str:
+    """
+    Trim by words (for英文) 与字符数（对中文也生效），避免超过 CLIP 长度。
+    """
+    if not text:
+        return text
+    cleaned = text.replace("\n", " ").strip()
+    parts = cleaned.split()
+    if len(parts) > max_words:
+        cleaned = " ".join(parts[:max_words])
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars]
+    return cleaned
+
+
 def compose_image_prompt(
     scene_text: str,
     character_blueprint: str,
-    use_controlnet: bool = False,
-    character_priority: str = "balanced",
+    character_mode: str = "text",
+    has_reference_image: bool = False,
     canon: Optional[Dict] = None,
     canon_enabled: bool = False,
 ) -> str:
-    blueprint = (character_blueprint or scene_text or "").strip()
-    if not blueprint:
-        blueprint = scene_text or ""
-    character_desc = blueprint or "same hero across all pages, consistent appearance"
+    blueprint_raw = (character_blueprint or "").strip()
+    scene_raw = (scene_text or "").strip()
 
-    if use_controlnet and character_priority == "upload":
-        character_hint = (
-            "Treat the uploaded image as the primary source of truth for the character's identity. "
-            "Keep face, armor, colors, and proportions as close as possible to the reference image. "
-            "Use the story text mainly for pose, action, and the surrounding environment."
-        )
-        blueprint_part = (
-            f"Character design: {character_desc}. Appearance must closely match the uploaded reference."
-        )
-    elif use_controlnet and character_priority == "text":
-        character_hint = (
-            "Create the character from the textual description while using the reference image only for rough pose or layout cues."
-        )
-        blueprint_part = f"Text-based character design: {character_desc}"
+    # 把蓝本和场景都限制在短 tag，避免超过 CLIP 77 token（词数 + 字符双重限制）
+    blueprint = _trim_text(blueprint_raw, max_words=14, max_chars=80)
+    # 优先用 LLM 压缩场景；若不可用则 fallback 到简单截断（更长）
+    scene_llm = _condense_scene_with_llm(scene_raw, blueprint)
+    scene_short = _trim_text(scene_llm, max_words=30, max_chars=200) if scene_llm else _compress_scene_tags(scene_raw, max_chars=120)
+    character_desc = blueprint or "same hero, consistent appearance"
+
+    if character_mode == "image" and has_reference_image:
+        character_hint = "follow uploaded image for identity and look, pose/environment from story"
+        blueprint_part = f"reference image + text: {character_desc}"
+    elif has_reference_image:
+        character_hint = "blend reference image and text, keep face consistent, follow story action"
+        blueprint_part = f"reference image + text: {character_desc}"
     else:
-        character_hint = (
-            "Blend the uploaded reference details with the textual description, keeping facial identity consistent "
-            "while still covering the full scene and action."
-        )
-        blueprint_part = f"Character reference: ({character_desc})"
+        character_hint = "single consistent hero, follow text blueprint for appearance and personality"
+        blueprint_part = f"text blueprint: {character_desc}"
 
     canon_bits = ""
     if canon_enabled and canon:
-        canon_bits = (
-            f"Allowed visual traits only: {canon_to_visual_snippet(canon)}. Do not add any other physical traits."
-        )
-    canon_bits = ((canon_bits + " ") if canon_bits else "") + "Single character only. No extra people."
-
-    return (
-        f"{QUALITY_PREFIX}. {COMPOSITION_HINT}. {FRONT_VIEW_HINT}. {blueprint_part}. {character_hint} "
-        f"{CHARACTER_ENFORCEMENT} {DETAIL_MAXIMIZER_HINT}. {canon_bits} "
-        f"Scene focus: {scene_text}. Keep the protagonist central while covering the full described context."
-    )
+        canon_bits = f"allowed only: {canon_to_visual_snippet(canon)}"
+    tags = [
+        f"scene: {scene_short}",
+        MACRO_ENV_HINT,
+        blueprint_part,
+        character_hint,
+        SCENE_ENV_HINT,
+        QUALITY_PREFIX,
+        CHARACTER_ENFORCEMENT,
+        COMPOSITION_HINT,
+        VISIBILITY_HINT,
+        DETAIL_MAXIMIZER_HINT,
+        CAMERA_VARIETY_HINT,
+        FRONT_VIEW_HINT,
+        canon_bits,
+    ]
+    # Keep non-empty tags, comma-separated concise English phrases
+    prompt = ", ".join(tag for tag in tags if tag)
+    # Final hard trim to ~75 tokens/words上限（双重限制），尽量完整保留故事摘要
+    return _trim_text(prompt, max_words=75, max_chars=240)
 
 
 def _build_negative_prompt_base(req: ImageRequest) -> str:
@@ -705,18 +809,71 @@ def _ensure_base_pipe(res: Resources):
     return res.pipe
 
 
-def _ensure_controlnet_pipe(res: Resources, control_type: ControlType):
-    cached = res.controlnet_cache.get(control_type)
-    if cached is not None:
-        return cached
-    base_pipe = _ensure_base_pipe(res)
-    pipe, model_id = load_controlnet_for_base(
-        base_pipe=base_pipe,
-        control_type=control_type,
-        token=settings.HF_TOKEN,
-    )
-    res.controlnet_cache[control_type] = pipe
-    return pipe
+def _maybe_apply_lora(pipe, res: Resources, lora_name: Optional[str], lora_scale: float):
+    """
+    Load/unload LoRA weights on demand to keep memory usage reasonable.
+    """
+    if not lora_name:
+        if res.active_lora:
+            try:
+                if hasattr(pipe, "unload_lora_weights"):
+                    pipe.unload_lora_weights()
+                elif hasattr(pipe, "set_default_attn_processor"):
+                    pipe.set_default_attn_processor()
+            except Exception:
+                pass
+            res.active_lora = None
+        return
+
+    base_dir = Path(settings.LORA_DIR).expanduser()
+    candidate = base_dir / lora_name
+    weight_dir = candidate / "weights"
+    target = weight_dir if weight_dir.exists() else candidate
+    if not target.exists():
+        raise ValueError(f"LoRA weights not found for '{lora_name}'")
+
+    if res.active_lora != lora_name:
+        try:
+            if hasattr(pipe, "unload_lora_weights"):
+                pipe.unload_lora_weights()
+            elif hasattr(pipe, "set_default_attn_processor"):
+                pipe.set_default_attn_processor()
+        except Exception:
+            pass
+        loaded = False
+        try:
+            pipe.load_lora_weights(str(target), adapter_name=lora_name)
+            loaded = True
+        except Exception:
+            try:
+                # diffusers 原生 attn_procs 保存格式
+                pipe.unet.load_attn_procs(str(target))
+                loaded = True
+            except Exception as exc:
+                raise ValueError(
+                    f"Invalid LoRA checkpoint for '{lora_name}'. 请使用最新代码重新训练 LoRA 后再生成。"
+                ) from exc
+        if loaded:
+            res.active_lora = lora_name
+    if res.active_lora != lora_name:
+        raise ValueError(f"LoRA '{lora_name}' failed to activate;请重新训练或检查权重路径。")
+    # 调整 LoRA scale
+    if hasattr(pipe, "set_adapters"):
+        try:
+            pipe.set_adapters(lora_name, adapter_weights=lora_scale)
+        except Exception:
+            try:
+                pipe.set_adapters([lora_name], adapter_weights=[lora_scale])
+            except Exception:
+                pass
+    # 如果是 attn_processors 格式，逐个设置 scale
+    for proc in getattr(pipe.unet, "attn_processors", {}).values():
+        if hasattr(proc, "scale"):
+            try:
+                proc.scale = lora_scale
+            except Exception:
+                pass
+    res.lora_scale = lora_scale
 
 
 def _fake_render_png(text: str, size: Tuple[int, int] = (768, 512)) -> Image.Image:
@@ -730,7 +887,55 @@ def _fake_render_png(text: str, size: Tuple[int, int] = (768, 512)) -> Image.Ima
     return img
 
 
+def _load_lora_hint(name: str) -> Optional[str]:
+    """
+    读取 LoRA metadata 中的 prompt 字段，作为简短的角色标签。
+    """
+    meta_path = Path(settings.LORA_DIR).expanduser() / name / "metadata.json"
+    try:
+        print(f"[LoRA hint] loading {meta_path}")
+    except Exception:
+        pass
+    if not meta_path.exists():
+        try:
+            print(f"[LoRA hint] not found: {meta_path}")
+        except Exception:
+            pass
+        return None
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        hint = data.get("prompt") or data.get("tags")
+        if hint:
+            trimmed = _trim_text(str(hint), max_words=20, max_chars=140)
+            try:
+                print(f"[LoRA hint] loaded prompt: {trimmed}")
+            except Exception:
+                pass
+            return trimmed
+    except Exception as exc:
+        try:
+            print(f"[LoRA hint] error reading {meta_path}: {exc}")
+        except Exception:
+            pass
+        return None
+    return None
+
+
 def _generate_image_sync(req: ImageRequest, res: Resources) -> Tuple[str, int]:
+    # Debug: 确认前端/上游是否把 LoRA 信息透传下来
+    try:
+        print(
+            "IMAGE REQ lora =",
+            getattr(req, "lora_name", None),
+            getattr(req, "lora_scale", None),
+            "character_mode =",
+            getattr(req, "character_mode", None),
+            "has_ref =",
+            bool(getattr(req, "reference_image_base64", None)),
+        )
+    except Exception:
+        pass
+
     try:
         pipe = _ensure_base_pipe(res)
     except Exception:
@@ -740,21 +945,32 @@ def _generate_image_sync(req: ImageRequest, res: Resources) -> Tuple[str, int]:
 
     seed = req.seed if req.seed is not None else random.randint(0, 2**32 - 1)
     target_size = res.pipe_target_size or infer_pipeline_target_size(pipe)
+    # 全局尺寸限制，避免生成过大的长宽；可通过环境变量 SD_MAX_SIDE 调整（默认 832）
+    try:
+        max_side_env = int(os.getenv("SD_MAX_SIDE", "832"))
+    except ValueError:
+        max_side_env = 832
+    target_size = clamp_size_to_max_side(target_size, max_side_env)
 
     character_mode = (getattr(req, "character_mode", "text") or "text").lower()
     reference_image: Optional[Image.Image] = None
-    if req.control_image_base64:
+    if req.reference_image_base64:
         try:
-            raw_ref = _decode_base64_image(req.control_image_base64)
+            raw_ref = _decode_base64_image(req.reference_image_base64)
             reference_image = preprocess_reference_image(raw_ref)
         except Exception:
             reference_image = None
 
     has_reference_image = reference_image is not None
-    if character_mode == "image":
-        req.character_priority = "upload"
-    elif character_mode == "text" and req.character_priority == "upload":
-        req.character_priority = "text"
+    # 如果没有参考图但管线已加载 IP-Adapter，则卸载/重置，避免 image_embeds 缺失报错
+    if not has_reference_image and _ip_adapter_enabled(pipe):
+        try:
+            if hasattr(pipe, "unload_ip_adapter"):
+                pipe.unload_ip_adapter()
+            elif hasattr(pipe, "set_default_attn_processor"):
+                pipe.set_default_attn_processor()
+        except Exception:
+            pass
 
     canon_enabled = (
         character_mode == "text"
@@ -762,81 +978,103 @@ def _generate_image_sync(req: ImageRequest, res: Resources) -> Tuple[str, int]:
         and bool(req.character_canon)
         and reference_image is None
     )
-    prompt = compose_image_prompt(
+    core_prompt = compose_image_prompt(
         req.scene_text,
         req.character_blueprint,
-        use_controlnet=req.use_controlnet,
-        character_priority=req.character_priority,
+        character_mode=character_mode,
+        has_reference_image=has_reference_image,
         canon=req.character_canon if canon_enabled else None,
         canon_enabled=canon_enabled,
     )
+
+    # 应用 LoRA，并生成触发词
+    trigger_token = None
+    lora_hint = None
+    if getattr(req, "lora_name", None):
+        _maybe_apply_lora(pipe, res, req.lora_name, float(getattr(req, "lora_scale", 0.8)))
+        trigger_token = f"<{req.lora_name}>"
+        lora_hint = _load_lora_hint(req.lora_name)
+
+    # 将 LoRA 提示（若有）置于触发词后，保证不超长
+    assembled = core_prompt
+    if lora_hint:
+        assembled = f"{lora_hint}, {assembled}"
+    assembled = _trim_text(assembled, max_words=50, max_chars=200)
+    prompt = f"{trigger_token}, {assembled}" if trigger_token else assembled
+
+    # Debug prompt lengths
+    try:
+        print(
+            "PROMPT_LEN words/chars =",
+            len(prompt.split()),
+            len(prompt),
+            "| prompt =",
+            prompt,
+        )
+        print("PROMPT_FULL:\n", prompt)
+        print("NEG_PROMPT:\n", neg_prompt)
+    except Exception:
+        pass
+
     neg_prompt = _build_negative_prompt_for_mode(req, character_mode, has_reference_image)
 
-    # 图片模式下：放大 IP-Adapter 的权重，让外貌更“按图说话”
-    base_ip_scale = 0.7
-    ip_adapter_scale = base_ip_scale
+    # IP-Adapter：有参考图则注入细节
+    base_ip_scale = 0.9
+    if has_reference_image:
+        base_ip_scale = 1.15
     if character_mode == "image" and has_reference_image:
-        ip_adapter_scale = 1.1
+        base_ip_scale = 1.2
+    ip_adapter_scale = base_ip_scale
 
-    if req.use_controlnet and reference_image is not None:
-        control_image = resize_image_to_model(reference_image, target_size)
-        control_map = prepare_control_image(
-            control_image,
-            req.control_type,
-            canny_low=req.canny_low,
-            canny_high=req.canny_high,
+    generator = None
+    if seed is not None:
+        device_type = (
+            pipe.device.type
+            if hasattr(pipe, "device") and hasattr(pipe.device, "type")
+            else ("cuda" if torch.cuda.is_available() else "cpu")
         )
-        control_map = resize_image_to_model(control_map, target_size)
-        controlnet_pipe = _ensure_controlnet_pipe(res, req.control_type)
-        # 保持与权重一致的半精度，防止 Float/Half 混用
-        try:
-            controlnet_pipe.to(dtype=torch.float16)
-        except Exception:
-            pass
-        ip_ready_cn = _ip_adapter_enabled(controlnet_pipe)
-        width = height = None
-        if target_size:
-            width, height = target_size
-        image = generate_with_controlnet(
-            controlnet_pipe,
-            prompt,
-            neg_prompt,
-            control_map,
-            seed,
-            steps=req.steps,
-            guidance_scale=req.guidance_scale,
-            width=width,
-            height=height,
-            controlnet_conditioning_scale=float(np.clip(req.control_strength, 0.5, 1.5)),
-            ip_adapter_image=reference_image if ip_ready_cn else None,
-            ip_adapter_scale=ip_adapter_scale,
-        )
-    else:
-        generator = None
-        if seed is not None:
-            device_type = (
-                pipe.device.type
-                if hasattr(pipe, "device") and hasattr(pipe.device, "type")
-                else ("cuda" if torch.cuda.is_available() else "cpu")
-            )
-            generator = torch.Generator(device_type).manual_seed(int(seed) & 0xFFFFFFFF)
+        generator = torch.Generator(device_type).manual_seed(int(seed) & 0xFFFFFFFF)
 
-        pipe_kwargs = dict(
-            negative_prompt=neg_prompt or None,
-            guidance_scale=req.guidance_scale,
-            num_inference_steps=req.steps,
-            generator=generator,
-        )
-        if target_size:
-            pipe_kwargs["width"], pipe_kwargs["height"] = target_size
-        if reference_image is not None and _ip_adapter_enabled(pipe):
-            pipe_kwargs["ip_adapter_image"] = reference_image
-            pipe_kwargs["ip_adapter_scale"] = ip_adapter_scale
-        with torch.inference_mode():
-            result = pipe(prompt, **pipe_kwargs)
-            image = result.images[0]
-            del result
-        _cuda_post_step_cleanup()
+    pipe_kwargs = dict(
+        negative_prompt=neg_prompt or None,
+        guidance_scale=req.guidance_scale,
+        num_inference_steps=req.steps,
+        generator=generator,
+    )
+    if target_size:
+        pipe_kwargs["width"], pipe_kwargs["height"] = target_size
+    if reference_image is not None and _ip_adapter_enabled(pipe):
+        ip_image = resize_image_to_model(reference_image, target_size)
+        pipe_kwargs["ip_adapter_scale"] = ip_adapter_scale
+        ip_embeds = None
+        if hasattr(pipe, "prepare_ip_adapter_image_embeds"):
+            try:
+                ip_embeds = pipe.prepare_ip_adapter_image_embeds(
+                    ip_image,
+                    device=getattr(pipe, "_execution_device", None) or getattr(pipe, "device", None),
+                    num_images_per_prompt=pipe_kwargs.get("num_images_per_prompt", 1),
+                    do_classifier_free_guidance=(req.guidance_scale or 0) > 1,
+                )
+            except Exception:
+                ip_embeds = None
+        if ip_embeds is None:
+            try:
+                ip_embeds = _encode_ip_adapter_embeds(
+                    pipe,
+                    ip_image,
+                    req.guidance_scale,
+                    pipe_kwargs.get("num_images_per_prompt", 1),
+                )
+            except Exception:
+                ip_embeds = None
+        if ip_embeds is None:
+            raise ValueError("IP-Adapter requires image_embeds but encoding failed.")
+        pipe_kwargs["added_cond_kwargs"] = {"image_embeds": ip_embeds}
+    with torch.inference_mode():
+        result = pipe(prompt, **pipe_kwargs)
+        image = result.images[0]
+        del result
+    _cuda_post_step_cleanup()
 
     return _image_to_dataurl(image), seed
 
