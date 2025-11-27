@@ -14,7 +14,8 @@ __pycache__/
 
 # Logs and dumps
 *.log
-
+*.jpg
+*.png
 # OS / editor
 .DS_Store
 
