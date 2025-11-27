@@ -12,6 +12,7 @@ from typing import Dict, Optional, Tuple
 from PIL import Image, ImageDraw, ImageOps
 
 import httpx
+from datetime import datetime
 
 from ..config import settings
 from ..deps import Resources
@@ -48,6 +49,7 @@ DETAIL_MAXIMIZER_HINT = "show important objects and actions"
 FRONT_VIEW_HINT = "single hero, identifiable face"
 SCENE_ENV_HINT = "moody battlefield, ruins, sparks, smoke wisps, moonlight sky, depth and scale"
 MACRO_ENV_HINT = "epic wide vista, distant ruins, looming mountains, stormy sky, scale and depth"
+PROMPT_LOG_DIR = Path(settings.LORA_DIR).expanduser().parent / "prompt_logs"
 
 
 def _trim_text(text: str, max_words: int, max_chars: int) -> str:
@@ -120,6 +122,65 @@ def _condense_scene_with_llm(scene_text: str, blueprint: str) -> Optional[str]:
     except Exception:
         return None
     return None
+
+
+def _extract_scene_visual_info_with_llm(scene_text: str, blueprint: str) -> Optional[dict]:
+    """
+    调用 LLM 提取与画面相关的信息，要求 JSON 输出：
+    {
+      "hero_description": "...",
+      "hero_action": "...",
+      "scene_background": "...",
+      "lighting": "...",
+      "mood": "...",
+      "discard_notes": "..."
+    }
+    """
+    api_key = settings.DEEPSEEK_API_KEY
+    api_base = settings.DEEPSEEK_API_BASE or "https://api.deepseek.com"
+    model = settings.DEEPSEEK_MODEL or "deepseek-chat"
+    if not api_key:
+        return None
+    prompt = f"""
+你是图像提示词助手，只提取对画面有用的信息，并输出 JSON（不要额外文字）。
+字段:
+- hero_description: 主角外貌/服装等，英文逗号短语
+- hero_action: 主角正在做什么，英文逗号短语
+- scene_background: 场景/环境，英文逗号短语
+- lighting: 光线效果，英文逗号短语
+- mood: 氛围标签，英文逗号短语
+- discard_notes: 需要丢掉的剧情信息说明，用中文
+
+角色蓝本: {blueprint}
+故事片段: {scene_text}
+
+直接输出 JSON。
+"""
+    try:
+        resp = httpx.post(
+            f"{api_base.rstrip('/')}/v1/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+            },
+            timeout=15.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        choices = data.get("choices") or []
+        if not choices:
+            return None
+        content = choices[0].get("message", {}).get("content", "")
+        if not content:
+            return None
+        try:
+            return json.loads(content)
+        except Exception:
+            return None
+    except Exception:
+        return None
 IP_ADAPTER_PATH = Path("/home/reggie/ComfyUI/models/ipadapter/sdxl_models/ip-adapter-plus-face_sdxl_vit-h/ip-adapter-plus-face_sdxl_vit-h.safetensors")
 
 APPEARANCE_LEXICON = [
@@ -713,15 +774,27 @@ def compose_image_prompt(
     has_reference_image: bool = False,
     canon: Optional[Dict] = None,
     canon_enabled: bool = False,
-) -> str:
+) -> Tuple[str, Optional[dict], str]:
     blueprint_raw = (character_blueprint or "").strip()
     scene_raw = (scene_text or "").strip()
 
-    # 把蓝本和场景都限制在短 tag，避免超过 CLIP 77 token（词数 + 字符双重限制）
-    blueprint = _trim_text(blueprint_raw, max_words=14, max_chars=80)
-    # 优先用 LLM 压缩场景；若不可用则 fallback 到简单截断（更长）
-    scene_llm = _condense_scene_with_llm(scene_raw, blueprint)
-    scene_short = _trim_text(scene_llm, max_words=30, max_chars=200) if scene_llm else _compress_scene_tags(scene_raw, max_chars=120)
+    blueprint = _trim_text(blueprint_raw, max_words=60, max_chars=220)
+    # 优先用 LLM 提取结构化视觉信息；失败再回退到原有压缩逻辑
+    scene_info = _extract_scene_visual_info_with_llm(scene_raw, blueprint_raw or blueprint)
+    scene_short = None
+    if scene_info:
+        hero_action = scene_info.get("hero_action")
+        background = scene_info.get("scene_background")
+        lighting = scene_info.get("lighting")
+        mood = scene_info.get("mood")
+        # 只用这些构成场景摘要，不再重复人物长相
+        parts = [hero_action, background, lighting, mood]
+        scene_joined = ", ".join(p for p in parts if p)
+        # 场景摘要更紧凑，为后面的通用标签留空间
+        scene_short = _trim_text(scene_joined, max_words=22, max_chars=140)
+    if not scene_short:
+        scene_llm = _condense_scene_with_llm(scene_raw, blueprint)
+        scene_short = _trim_text(scene_llm, max_words=25, max_chars=140) if scene_llm else _compress_scene_tags(scene_raw, max_chars=120)
     character_desc = blueprint or "same hero, consistent appearance"
 
     if character_mode == "image" and has_reference_image:
@@ -738,11 +811,15 @@ def compose_image_prompt(
     if canon_enabled and canon:
         canon_bits = f"allowed only: {canon_to_visual_snippet(canon)}"
     tags = [
+        # 先放场景/角色内容
         f"scene: {scene_short}",
-        MACRO_ENV_HINT,
         blueprint_part,
         character_hint,
+        canon_bits,
+        # 环境标签
+        MACRO_ENV_HINT,
         SCENE_ENV_HINT,
+        # 通用质量/构图标签
         QUALITY_PREFIX,
         CHARACTER_ENFORCEMENT,
         COMPOSITION_HINT,
@@ -750,12 +827,12 @@ def compose_image_prompt(
         DETAIL_MAXIMIZER_HINT,
         CAMERA_VARIETY_HINT,
         FRONT_VIEW_HINT,
-        canon_bits,
     ]
     # Keep non-empty tags, comma-separated concise English phrases
     prompt = ", ".join(tag for tag in tags if tag)
-    # Final hard trim to ~75 tokens/words上限（双重限制），尽量完整保留故事摘要
-    return _trim_text(prompt, max_words=75, max_chars=240)
+    # 放宽总长，保留更多场景与标签
+    prompt_final = _trim_text(prompt, max_words=70, max_chars=320)
+    return prompt_final, scene_info, scene_short
 
 
 def _build_negative_prompt_base(req: ImageRequest) -> str:
@@ -887,6 +964,34 @@ def _fake_render_png(text: str, size: Tuple[int, int] = (768, 512)) -> Image.Ima
     return img
 
 
+def _log_prompt_debug(
+    lora_name: Optional[str],
+    prompt: str,
+    neg_prompt: str,
+    scene_raw: str,
+    scene_short: str,
+    scene_info: Optional[dict],
+    blueprint: str,
+):
+    try:
+        PROMPT_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        ts = datetime.utcnow().isoformat()
+        fname = f"{ts}_{lora_name or 'nolora'}.json"
+        payload = {
+            "time": ts,
+            "lora": lora_name,
+            "prompt": prompt,
+            "negative_prompt": neg_prompt,
+            "scene_raw": scene_raw,
+            "scene_short": scene_short,
+            "scene_info": scene_info,
+            "blueprint": blueprint,
+        }
+        (PROMPT_LOG_DIR / fname).write_text(json.dumps(payload, ensure_ascii=False, indent=2))
+    except Exception:
+        pass
+
+
 def _load_lora_hint(name: str) -> Optional[str]:
     """
     读取 LoRA metadata 中的 prompt 字段，作为简短的角色标签。
@@ -978,7 +1083,7 @@ def _generate_image_sync(req: ImageRequest, res: Resources) -> Tuple[str, int]:
         and bool(req.character_canon)
         and reference_image is None
     )
-    core_prompt = compose_image_prompt(
+    core_prompt, scene_info, scene_short = compose_image_prompt(
         req.scene_text,
         req.character_blueprint,
         character_mode=character_mode,
@@ -995,12 +1100,16 @@ def _generate_image_sync(req: ImageRequest, res: Resources) -> Tuple[str, int]:
         trigger_token = f"<{req.lora_name}>"
         lora_hint = _load_lora_hint(req.lora_name)
 
-    # 将 LoRA 提示（若有）置于触发词后，保证不超长
-    assembled = core_prompt
+    # story boost 保留场景摘要
+    story_boost = f"story focus: {scene_short}" if scene_short else ""
+    assembled = ", ".join([p for p in [story_boost, core_prompt] if p])
     if lora_hint:
         assembled = f"{lora_hint}, {assembled}"
-    assembled = _trim_text(assembled, max_words=50, max_chars=200)
+    # 放宽截断，让故事信息能保留下来
+    assembled = _trim_text(assembled, max_words=70, max_chars=360)
     prompt = f"{trigger_token}, {assembled}" if trigger_token else assembled
+
+    neg_prompt = _build_negative_prompt_for_mode(req, character_mode, has_reference_image)
 
     # Debug prompt lengths
     try:
@@ -1016,7 +1125,16 @@ def _generate_image_sync(req: ImageRequest, res: Resources) -> Tuple[str, int]:
     except Exception:
         pass
 
-    neg_prompt = _build_negative_prompt_for_mode(req, character_mode, has_reference_image)
+    # 持久化日志，便于后续调整
+    _log_prompt_debug(
+        getattr(req, "lora_name", None),
+        prompt,
+        neg_prompt,
+        req.scene_text,
+        scene_short,
+        scene_info,
+        req.character_blueprint,
+    )
 
     # IP-Adapter：有参考图则注入细节
     base_ip_scale = 0.9

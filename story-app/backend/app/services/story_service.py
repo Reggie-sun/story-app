@@ -38,10 +38,12 @@ CANON_RULES = (
 )
 
 BLUEPRINT_SYSTEM = (
-    "You are a senior visual prompt engineer. Output an English prompt (<=90 words) in one paragraph; "
-    "cover: Name, Appearance, Outfit, Accessories, Color Palette, Personality, Style. "
-    "Start with 'same character every image - ' + name; emphasize face/eyes/hair/skin/outfit/props; "
-    "enforce wide cinematic establishing shot and panoramic composition. Single protagonist only."
+    "You are a senior visual prompt engineer. Output one English prompt (<=90 words), one paragraph. "
+    "Must include in order of priority: (1) character identity + appearance (face/eyes/hair/skin/body/armor/weapon/props), "
+    "(2) specific pose/action/gesture, (3) scene environment + background mood, (4) style/lighting/color palette. "
+    "Start with 'same character every image - ' + name; keep single protagonist, no extra characters. "
+    "Use cinematic wide/panoramic composition, concrete verbs, grounded setting. "
+    "Respect the Character Profile details; do not invent new gear or body traits."
 )
 
 
@@ -297,7 +299,12 @@ Story setup from user:
         {"role": "system", "content": BLUEPRINT_SYSTEM},
         {
             "role": "user",
-            "content": f"Name: {req.character_name}\nStory: {story_text}",
+            "content": (
+                f"Name: {req.character_name}\n"
+                f"Character Profile:\n{req.input_text}\n"
+                f"Story:\n{story_text}\n"
+                "Priorities: 1) 角色信息 2) 姿势动作 3) 场景环境 4) 画面风格."
+            ),
         },
     ]
     blueprint_raw = await call_ollama(blueprint_messages)
