@@ -38,11 +38,13 @@ CANON_RULES = (
 )
 
 BLUEPRINT_SYSTEM = (
-    "You are a senior visual prompt engineer. Output one English prompt (<=90 words), one paragraph. "
+    "You are a senior visual prompt engineer. Output one concise English prompt (<=60 words), single paragraph of comma phrases. "
+    "Stay under ~75 CLIP tokens. "
     "Must include in order of priority: (1) character identity + appearance (face/eyes/hair/skin/body/armor/weapon/props), "
-    "(2) specific pose/action/gesture, (3) scene environment + background mood, (4) style/lighting/color palette. "
+    "(2) explicit pose/action with limb placement and weapon/wing movement (body orientation, head/eye direction, hands and feet), "
+    "(3) scene environment + background mood, (4) style/lighting/color palette. "
     "Start with 'same character every image - ' + name; keep single protagonist, no extra characters. "
-    "Use cinematic wide/panoramic composition, concrete verbs, grounded setting. "
+    "Use cinematic wide/panoramic composition, concrete action verbs, grounded setting, face visible. "
     "Respect the Character Profile details; do not invent new gear or body traits."
 )
 
@@ -308,11 +310,11 @@ Story setup from user:
         },
     ]
     blueprint_raw = await call_ollama(blueprint_messages)
-    image_blueprint = trim_words(blueprint_raw.strip(), 90) if blueprint_raw else None
+    image_blueprint = trim_words(blueprint_raw.strip(), 60) if blueprint_raw else None
     if not image_blueprint:
         fallback_blueprint = blueprint_from_appearance_refs(req.character_name, appearance_refs)
         if fallback_blueprint:
-            image_blueprint = trim_words(fallback_blueprint, 90)
+            image_blueprint = trim_words(fallback_blueprint, 60)
 
     return StoryResponse(
         pages=pages,

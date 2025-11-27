@@ -20,7 +20,15 @@ export default function Controls({ numPages, setNumPages, words, setWords, seed,
         <input className="mt-1 rounded-md border px-2 py-1" type="number" min={2} max={10} value={numPages} onChange={e => setNumPages(parseInt(e.target.value || '6'))} />
       </label>
       <label className="flex flex-col text-sm">Words/Page
-        <input className="mt-1 rounded-md border px-2 py-1" type="number" min={60} max={220} step={5} value={words} onChange={e => setWords(parseInt(e.target.value || '120'))} />
+        <input
+          className="mt-1 rounded-md border px-2 py-1"
+          type="number"
+          min={10}
+          max={50}
+          step={1}
+          value={words}
+          onChange={e => setWords(parseInt(e.target.value || '35'))}
+        />
       </label>
       <label className="flex flex-col text-sm">Seed (optional)
         <input className="mt-1 rounded-md border px-2 py-1" type="number" value={seed ?? ''} onChange={e => setSeed(e.target.value === '' ? undefined : parseInt(e.target.value))} />

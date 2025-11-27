@@ -13,6 +13,10 @@ from PIL import Image, ImageDraw, ImageOps
 
 import httpx
 from datetime import datetime
+try:
+    from transformers import CLIPTokenizer
+except Exception:  # pragma: no cover
+    CLIPTokenizer = None  # type: ignore
 
 from ..config import settings
 from ..deps import Resources
@@ -36,7 +40,7 @@ import torch.nn.functional as F
 
 
 QUALITY_PREFIX = "masterpiece, high detail, cinematic lighting"
-CHARACTER_ENFORCEMENT = "same character, consistent face, correct anatomy, five fingers"
+CHARACTER_ENFORCEMENT = "same character, consistent face, correct anatomy"
 DEFAULT_NEGATIVE_PROMPT = (
     "low quality, bad anatomy, deformed, wrong perspective, extra limbs, missing fingers, cropped, blur, low resolution, watermark, text, signature, overexposed, underexposed, monochrome, haze, fog, noise"
 )
@@ -47,9 +51,49 @@ CAMERA_VARIETY_HINT = "wide or medium shot, face visible"
 VISIBILITY_HINT = "clean visibility, avoid fog or smoke"
 DETAIL_MAXIMIZER_HINT = "show important objects and actions"
 FRONT_VIEW_HINT = "single hero, identifiable face"
-SCENE_ENV_HINT = "moody battlefield, ruins, sparks, smoke wisps, moonlight sky, depth and scale"
+ACTION_VISIBILITY_HINT = "full body, face visible, weapon and wings visible"
+SCENE_ENV_HINT = "moody battlefield ruins, sparks, moonlit sky, depth"
 MACRO_ENV_HINT = "epic wide vista, distant ruins, looming mountains, stormy sky, scale and depth"
 PROMPT_LOG_DIR = Path(settings.LORA_DIR).expanduser().parent / "prompt_logs"
+CLIP_TOKEN_LIMIT = 77
+_CLIP_TOKENIZER = None
+
+
+def _get_clip_tokenizer(tokenizer_hint=None):
+    if tokenizer_hint is not None:
+        return tokenizer_hint
+    global _CLIP_TOKENIZER
+    if _CLIP_TOKENIZER is None and CLIPTokenizer is not None:
+        tok_name = os.getenv("CLIP_TOKENIZER_NAME", "openai/clip-vit-large-patch14")
+        try:
+            _CLIP_TOKENIZER = CLIPTokenizer.from_pretrained(tok_name)
+        except Exception:
+            _CLIP_TOKENIZER = None
+    return _CLIP_TOKENIZER
+
+
+def _trim_by_tokens(text: str, max_tokens: int = CLIP_TOKEN_LIMIT, tokenizer_hint=None) -> str:
+    """
+    Clamp prompt length to the CLIP token limit (default 77) to avoid silent truncation.
+    """
+    if not text:
+        return text
+    tok = _get_clip_tokenizer(tokenizer_hint)
+    if tok is None:
+        return text.strip()
+    try:
+        encoded = tok(
+            text,
+            truncation=True,
+            max_length=max_tokens,
+            padding=False,
+            add_special_tokens=True,
+            return_attention_mask=False,
+        )
+        decoded = tok.decode(encoded["input_ids"], skip_special_tokens=True)
+        return decoded.strip()
+    except Exception:
+        return text.strip()
 
 
 def _trim_text(text: str, max_words: int, max_chars: int) -> str:
@@ -61,13 +105,15 @@ def _trim_text(text: str, max_words: int, max_chars: int) -> str:
     cleaned = text.replace("\n", " ").strip()
     parts = cleaned.split()
     if len(parts) > max_words:
-        cleaned = " ".join(parts[:max_words])
+        parts = parts[:max_words]
+    cleaned = " ".join(parts)
     if len(cleaned) > max_chars:
-        cleaned = cleaned[:max_chars]
+        truncated = cleaned[:max_chars].rsplit(" ", 1)[0].strip()
+        cleaned = truncated or cleaned[:max_chars]
     return cleaned
 
 
-def _compress_scene_tags(scene_text: str, max_chars: int = 120) -> str:
+def _compress_scene_tags(scene_text: str, max_chars: int = 150) -> str:
     """
     将故事段落压缩成简短标签，去除多余标点，只取前若干字符。
     适用于中文段落，避免 CLIP 超长。
@@ -761,9 +807,11 @@ def _trim_text(text: str, max_words: int, max_chars: int) -> str:
     cleaned = text.replace("\n", " ").strip()
     parts = cleaned.split()
     if len(parts) > max_words:
-        cleaned = " ".join(parts[:max_words])
+        parts = parts[:max_words]
+    cleaned = " ".join(parts)
     if len(cleaned) > max_chars:
-        cleaned = cleaned[:max_chars]
+        truncated = cleaned[:max_chars].rsplit(" ", 1)[0].strip()
+        cleaned = truncated or cleaned[:max_chars]
     return cleaned
 
 
@@ -778,60 +826,36 @@ def compose_image_prompt(
     blueprint_raw = (character_blueprint or "").strip()
     scene_raw = (scene_text or "").strip()
 
-    blueprint = _trim_text(blueprint_raw, max_words=60, max_chars=220)
-    # 优先用 LLM 提取结构化视觉信息；失败再回退到原有压缩逻辑
+    blueprint = _trim_text(blueprint_raw, max_words=45, max_chars=190)
+    blueprint = _trim_by_tokens(blueprint, max_tokens=32)
+    # 只保留故事文本与场景摘要，外加动作标签，不再额外加其它提示
     scene_info = _extract_scene_visual_info_with_llm(scene_raw, blueprint_raw or blueprint)
     scene_short = None
+    action_block = ""
     if scene_info:
         hero_action = scene_info.get("hero_action")
         background = scene_info.get("scene_background")
         lighting = scene_info.get("lighting")
         mood = scene_info.get("mood")
-        # 只用这些构成场景摘要，不再重复人物长相
         parts = [hero_action, background, lighting, mood]
         scene_joined = ", ".join(p for p in parts if p)
-        # 场景摘要更紧凑，为后面的通用标签留空间
-        scene_short = _trim_text(scene_joined, max_words=22, max_chars=140)
+        scene_short = _trim_text(scene_joined, max_words=20, max_chars=140)
+        if hero_action:
+            action_block = _trim_text(hero_action, max_words=16, max_chars=120)
     if not scene_short:
         scene_llm = _condense_scene_with_llm(scene_raw, blueprint)
-        scene_short = _trim_text(scene_llm, max_words=25, max_chars=140) if scene_llm else _compress_scene_tags(scene_raw, max_chars=120)
-    character_desc = blueprint or "same hero, consistent appearance"
+        scene_short = (
+            _trim_text(scene_llm, max_words=20, max_chars=140)
+            if scene_llm
+            else _compress_scene_tags(scene_raw, max_chars=150)
+        )
+    if not action_block and scene_short:
+        action_block = scene_short
 
-    if character_mode == "image" and has_reference_image:
-        character_hint = "follow uploaded image for identity and look, pose/environment from story"
-        blueprint_part = f"reference image + text: {character_desc}"
-    elif has_reference_image:
-        character_hint = "blend reference image and text, keep face consistent, follow story action"
-        blueprint_part = f"reference image + text: {character_desc}"
-    else:
-        character_hint = "single consistent hero, follow text blueprint for appearance and personality"
-        blueprint_part = f"text blueprint: {character_desc}"
-
-    canon_bits = ""
-    if canon_enabled and canon:
-        canon_bits = f"allowed only: {canon_to_visual_snippet(canon)}"
-    tags = [
-        # 先放场景/角色内容
-        f"scene: {scene_short}",
-        blueprint_part,
-        character_hint,
-        canon_bits,
-        # 环境标签
-        MACRO_ENV_HINT,
-        SCENE_ENV_HINT,
-        # 通用质量/构图标签
-        QUALITY_PREFIX,
-        CHARACTER_ENFORCEMENT,
-        COMPOSITION_HINT,
-        VISIBILITY_HINT,
-        DETAIL_MAXIMIZER_HINT,
-        CAMERA_VARIETY_HINT,
-        FRONT_VIEW_HINT,
-    ]
-    # Keep non-empty tags, comma-separated concise English phrases
-    prompt = ", ".join(tag for tag in tags if tag)
-    # 放宽总长，保留更多场景与标签
-    prompt_final = _trim_text(prompt, max_words=70, max_chars=320)
+    # 使用故事文本/场景摘要作为唯一内容
+    prompt_final = ", ".join(p for p in [action_block, scene_short or scene_raw] if p)
+    prompt_final = _trim_text(prompt_final, max_words=65, max_chars=340)
+    prompt_final = _trim_by_tokens(prompt_final, max_tokens=CLIP_TOKEN_LIMIT)
     return prompt_final, scene_info, scene_short
 
 
@@ -1100,28 +1124,34 @@ def _generate_image_sync(req: ImageRequest, res: Resources) -> Tuple[str, int]:
         trigger_token = f"<{req.lora_name}>"
         lora_hint = _load_lora_hint(req.lora_name)
 
-    # story boost 保留场景摘要
-    story_boost = f"story focus: {scene_short}" if scene_short else ""
-    assembled = ", ".join([p for p in [story_boost, core_prompt] if p])
+    assembled = core_prompt
     if lora_hint:
         assembled = f"{lora_hint}, {assembled}"
-    # 放宽截断，让故事信息能保留下来
-    assembled = _trim_text(assembled, max_words=70, max_chars=360)
+    # 控制总长度，避免超过 CLIP 上限
+    assembled = _trim_text(assembled, max_words=65, max_chars=340)
     prompt = f"{trigger_token}, {assembled}" if trigger_token else assembled
 
     neg_prompt = _build_negative_prompt_for_mode(req, character_mode, has_reference_image)
 
+    tokenizer_hint = getattr(pipe, "tokenizer", None) or getattr(pipe, "tokenizer_2", None)
+    prompt = _trim_by_tokens(prompt, max_tokens=CLIP_TOKEN_LIMIT, tokenizer_hint=tokenizer_hint)
+    neg_prompt = _trim_by_tokens(neg_prompt, max_tokens=CLIP_TOKEN_LIMIT, tokenizer_hint=tokenizer_hint)
+
     # Debug prompt lengths
     try:
+        tok = _get_clip_tokenizer(tokenizer_hint)
+        prompt_tokens = len(tok(prompt)["input_ids"]) if tok else None
+        neg_tokens = len(tok(neg_prompt)["input_ids"]) if tok else None
         print(
-            "PROMPT_LEN words/chars =",
+            "PROMPT_LEN words/chars/tokens =",
             len(prompt.split()),
             len(prompt),
+            prompt_tokens,
             "| prompt =",
             prompt,
         )
         print("PROMPT_FULL:\n", prompt)
-        print("NEG_PROMPT:\n", neg_prompt)
+        print("NEG_PROMPT:", neg_tokens, "\n", neg_prompt)
     except Exception:
         pass
 

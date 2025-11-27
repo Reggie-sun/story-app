@@ -37,7 +37,7 @@ export default function App() {
   const [characterProfile, setCharacterProfile] = useState('')
   const [name, setName] = useState('亚托克斯')
   const [numPages, setNumPages] = useState(6)
-  const [words, setWords] = useState(70)
+  const [words, setWords] = useState(35)
   const [seed, setSeed] = useState<number | undefined>(undefined)
   const [steps, setSteps] = useState(18)
   const [scale, setScale] = useState(3.5)
@@ -52,11 +52,33 @@ export default function App() {
   const [canonError, setCanonError] = useState<string | null>(null)
   const [characterCanon, setCharacterCanon] = useState<Record<string, any> | undefined>(undefined)
   const [characterMode, setCharacterMode] = useState<'image' | 'text'>('text')
+  const [referenceImage, setReferenceImage] = useState<string | null>(null)
   type LoraOption = LoraListRes['items'][number]
   const [loraOptions, setLoraOptions] = useState<LoraOption[]>([])
   const [selectedLora, setSelectedLora] = useState<string>('')
   const [loraScale, setLoraScale] = useState(0.85)
   const [error, setError] = useState<string | null>(null)
+
+  function handleReferenceImageChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0]
+    if (!file) {
+      setReferenceImage(null)
+      return
+    }
+    const reader = new FileReader()
+    reader.onloadend = () => {
+      const result = reader.result
+      if (typeof result === 'string') {
+        setReferenceImage(result)
+        setCharacterMode('image')
+      }
+    }
+    reader.readAsDataURL(file)
+  }
+
+  function clearReferenceImage() {
+    setReferenceImage(null)
+  }
 
   const baseStoryReady = useMemo(
     () => inputText.trim().length > 0 && name.trim().length > 0,
@@ -73,6 +95,9 @@ export default function App() {
       setEnableCanon(false)
       setCharacterCanon(undefined)
       setCanonText('')
+    }
+    if (characterMode === 'text') {
+      setReferenceImage(null)
     }
   }, [characterMode])
 
@@ -186,7 +211,7 @@ ${inputText}`.trim()
             steps,
             enable_canon_mode: characterMode === 'text' && enableCanon,
             character_canon: characterMode === 'text' && enableCanon ? characterCanon : undefined,
-            reference_image_base64: undefined,
+            reference_image_base64: characterMode === 'image' ? referenceImage ?? undefined : undefined,
             character_mode: characterMode,
             lora_name: selectedLora || undefined,
             lora_scale: selectedLora ? loraScale : 0
@@ -289,6 +314,56 @@ ${inputText}`.trim()
             <input className="mt-1 w-full rounded-md border px-3 py-2" value={negativePrompt} onChange={e => setNegativePrompt(e.target.value)} />
           </label>
           <div className="grid gap-4 md:grid-cols-2">
+            <div className="space-y-2">
+              <p className="text-sm font-medium">角色来源</p>
+              <div className="flex items-center gap-4 text-sm">
+                <label className="flex items-center gap-1">
+                  <input
+                    type="radio"
+                    value="text"
+                    checked={characterMode === 'text'}
+                    onChange={() => setCharacterMode('text')}
+                  />
+                  仅文字蓝本
+                </label>
+                <label className="flex items-center gap-1">
+                  <input
+                    type="radio"
+                    value="image"
+                    checked={characterMode === 'image'}
+                    onChange={() => setCharacterMode('image')}
+                  />
+                  参考图 + 蓝本
+                </label>
+              </div>
+              <div className="space-y-2 rounded-lg border bg-gray-50 p-3">
+                <label className="block text-xs font-medium text-gray-700">
+                  上传参考图（启用 IP-Adapter，覆盖脸型/外观）
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="mt-1 block w-full text-xs"
+                    onChange={handleReferenceImageChange}
+                    disabled={busy}
+                  />
+                </label>
+                {referenceImage ? (
+                  <div className="flex items-start gap-3">
+                    <img src={referenceImage} alt="reference" className="w-20 h-20 rounded object-cover border" />
+                    <button
+                      type="button"
+                      className="text-xs text-red-600 underline"
+                      onClick={clearReferenceImage}
+                      disabled={busy}
+                    >
+                      移除参考图
+                    </button>
+                  </div>
+                ) : (
+                  <p className="text-xs text-gray-500">可选。如果未上传，IP-Adapter 不会启用。</p>
+                )}
+              </div>
+            </div>
             <label className="text-sm">LoRA (可选)
               <select
                 className="mt-1 w-full rounded-md border px-3 py-2"
