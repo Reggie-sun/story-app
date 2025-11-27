@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import Controls from './components/Controls'
 import LoraTrainer from './components/LoraTrainer'
 import { generateStory, generateImage, listLoras } from './lib/api'
+import type { LoraListRes } from './lib/api'
 
 const DEFAULT_STORY = '亚托克斯在符文大陆乱杀，整个符文之地都在他的暗裔屠刀之下颤抖。'
 const DEFAULT_NEGATIVE_PROMPT = 'blurry, low quality, low resolution, pixelated, bad anatomy, deformed, disfigured, extra limbs, missing fingers, ugly, distorted face, wrong proportions, poorly drawn, out of frame, watermark, text, signature, logo, cropped, artifacts, noise, oversaturated, underexposed, foggy, haze, mist, smoky, low contrast, washed out, monochrome, abstract background, motion blur, soft focus, empty background, bokeh'
@@ -51,7 +52,8 @@ export default function App() {
   const [canonError, setCanonError] = useState<string | null>(null)
   const [characterCanon, setCharacterCanon] = useState<Record<string, any> | undefined>(undefined)
   const [characterMode, setCharacterMode] = useState<'image' | 'text'>('text')
-  const [loraOptions, setLoraOptions] = useState<{ name: string; preview_image_base64?: string; trigger_token?: string }[]>([])
+  type LoraOption = LoraListRes['items'][number]
+  const [loraOptions, setLoraOptions] = useState<LoraOption[]>([])
   const [selectedLora, setSelectedLora] = useState<string>('')
   const [loraScale, setLoraScale] = useState(0.85)
   const [error, setError] = useState<string | null>(null)
@@ -392,7 +394,7 @@ ${inputText}`.trim()
               setSelectedLora(name)
               try {
                 const res = await listLoras()
-                setAvailableLoras(res.items.map(item => item.name))
+                setLoraOptions(res.items)
               } catch (err) {
                 console.error('刷新 LoRA 列表失败', err)
               }
